@@ -267,10 +267,25 @@ fn main() {
 
     let mut actions: Vec<ActionEvent> = Vec::with_capacity(8);
     let mut last_frame = Instant::now();
-    let mut last_ipc_poll = Instant::now();
     #[cfg(target_os = "linux")]
     let mut backlight_saved: Option<BacklightState> = None;
     let mut prev_screen_off = false;
+
+    // Non-blocking background IPC poller so the render thread NEVER stalls on socket I/O
+    let (state_tx, state_rx) = std::sync::mpsc::channel::<xinced_proto::DaemonState>();
+    let poll_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll_stop_bg = std::sync::Arc::clone(&poll_stop);
+    let poller_handle = std::thread::spawn(move || {
+        let mut bg_ipc = IpcClient::new();
+        while !poll_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(st) = bg_ipc.get_state() {
+                if state_tx.send(st).is_err() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    });
 
     'running: loop {
         let now = Instant::now();
@@ -330,26 +345,27 @@ fn main() {
         }
         input.layout_mode = app.input_layout;
 
-        // Poll daemon playback position every 80ms
-        if last_ipc_poll.elapsed() >= Duration::from_millis(80) {
-            last_ipc_poll = Instant::now();
-            if let Ok(st) = ipc.get_state() {
-                let need_refresh = st.library_rev != last_library_rev
-                    || (app.tracks.is_empty() && st.library_count > 0);
-                if need_refresh {
-                    if let Ok(lib) = ipc.get_library() {
-                        let prev_len = app.tracks.len();
-                        app.tracks = lib;
-                        app.loaded_lyrics_track = 0;
-                        app.rebuild_rows();
-                        last_library_rev = st.library_rev;
-                        if app.tracks.len() != prev_len && !app.tracks.is_empty() {
-                            app.set_toast(format!("Loaded {} tracks from library", app.tracks.len()));
-                        }
+        // Drain latest daemon state non-blockingly (0ms stall on UI thread)
+        let mut latest_st: Option<xinced_proto::DaemonState> = None;
+        while let Ok(st) = state_rx.try_recv() {
+            latest_st = Some(st);
+        }
+        if let Some(st) = latest_st {
+            let need_refresh = st.library_rev != last_library_rev
+                || (app.tracks.is_empty() && st.library_count > 0);
+            if need_refresh {
+                if let Ok(lib) = ipc.get_library() {
+                    let prev_len = app.tracks.len();
+                    app.tracks = lib;
+                    app.loaded_lyrics_track = 0;
+                    app.rebuild_rows();
+                    last_library_rev = st.library_rev;
+                    if app.tracks.len() != prev_len && !app.tracks.is_empty() {
+                        app.set_toast(format!("Loaded {} tracks from library", app.tracks.len()));
                     }
                 }
-                app.sync_daemon_state(st);
             }
+            app.sync_daemon_state(st);
         }
 
         let animating = app.update_animations(dt, &creator, &fonts);
@@ -371,17 +387,17 @@ fn main() {
             set_hw_backlight(app.screen_off, &mut backlight_saved);
         }
 
-        // Smart Thermal & Battery Frame Pacing (aligned to 60Hz VSync so Eco Mode stays locked at 30fps, never 20fps):
+        // Smart Thermal & Battery Frame Pacing:
         // - ScreenOff: 4fps (250ms)
         // - Idle static: 8fps (125ms)
-        // - Eco/Cool animating: 28ms sleep + VSync = crisp 33.3ms (30fps)
+        // - Eco/Cool animating: 14ms sleep + 60Hz VSync -> rock-solid 30.00fps (33.3ms, never overshoots to 50ms)
         // - Normal animating: VSync-paced 60fps
         let target_ms = if app.screen_off {
             250
         } else if !animating && app.last_input_at.elapsed().as_secs() > 2 {
             125
         } else if app.eco_mode {
-            28
+            14
         } else {
             0
         };
@@ -390,6 +406,9 @@ fn main() {
             std::thread::sleep(Duration::from_millis(target_ms) - elapsed);
         }
     }
+
+    poll_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = poller_handle.join();
 
     #[cfg(target_os = "linux")]
     set_hw_backlight(false, &mut backlight_saved);

@@ -3440,20 +3440,11 @@ impl<'a> AppState<'a> {
                             {
                                 fonts.measure_width(face, f32::from(sz), sub_text)
                             } else {
-                                let mut prefix = String::with_capacity(sub_text.len());
+                                let sub = &self.wrapped_lyrics[i][sub_i];
                                 let mut px = 0_u32;
-                                for word in &self.wrapped_lyrics[i][sub_i].words {
-                                    let before_w = if prefix.is_empty() {
-                                        0
-                                    } else {
-                                        fonts.measure_width(face, f32::from(sz), prefix.trim_end())
-                                    };
-                                    prefix.push_str(&word.text);
-                                    let after_w = fonts.measure_width(
-                                        face,
-                                        f32::from(sz),
-                                        prefix.trim_end(),
-                                    );
+                                for (wi, word) in sub.words.iter().enumerate() {
+                                    let (before_w, after_w) =
+                                        sub.word_spans.get(wi).copied().unwrap_or((0, 0));
                                     if pos_ms >= word.end_ms {
                                         px = after_w;
                                     } else if pos_ms > word.start_ms {
@@ -4674,6 +4665,28 @@ const fn lyric_pane_layout(mode: NowPlayingMode) -> (i32, i32, i32, i32, u16, i3
 struct WrappedSubLine {
     text: String,
     words: Vec<LyricWord>,
+    word_spans: Vec<(u32, u32)>,
+}
+
+fn compute_word_spans(
+    fonts: &FontEngine<'_>,
+    face: FontFace,
+    size_px: u16,
+    words: &[LyricWord],
+) -> Vec<(u32, u32)> {
+    let mut spans = Vec::with_capacity(words.len());
+    let mut prefix = String::new();
+    for w in words {
+        let before_w = if prefix.is_empty() {
+            0
+        } else {
+            fonts.measure_width(face, f32::from(size_px), prefix.trim_end())
+        };
+        prefix.push_str(&w.text);
+        let after_w = fonts.measure_width(face, f32::from(size_px), prefix.trim_end());
+        spans.push((before_w, after_w));
+    }
+    spans
 }
 
 fn wrap_lyric_line(
@@ -4696,6 +4709,7 @@ fn wrap_lyric_line(
                 out.push(WrappedSubLine {
                     text: cur,
                     words: Vec::new(),
+                    word_spans: Vec::new(),
                 });
                 cur = w.to_string();
             } else {
@@ -4706,6 +4720,7 @@ fn wrap_lyric_line(
             out.push(WrappedSubLine {
                 text: if cur.is_empty() { line.text.clone() } else { cur },
                 words: Vec::new(),
+                word_spans: Vec::new(),
             });
         }
         return out;
@@ -4720,9 +4735,12 @@ fn wrap_lyric_line(
         candidate.push_str(&word.text);
         let cand_w = fonts.measure_width(face, f32::from(size_px), candidate.trim_end());
         if !cur_words.is_empty() && cand_w > max_width {
+            let taken = std::mem::take(&mut cur_words);
+            let word_spans = compute_word_spans(fonts, face, size_px, &taken);
             out.push(WrappedSubLine {
                 text: cur_text.trim_end().to_string(),
-                words: std::mem::take(&mut cur_words),
+                words: taken,
+                word_spans,
             });
             cur_text.clear();
         }
@@ -4731,9 +4749,11 @@ fn wrap_lyric_line(
     }
 
     if !cur_words.is_empty() || out.is_empty() {
+        let word_spans = compute_word_spans(fonts, face, size_px, &cur_words);
         out.push(WrappedSubLine {
             text: cur_text.trim_end().to_string(),
             words: cur_words,
+            word_spans,
         });
     }
 

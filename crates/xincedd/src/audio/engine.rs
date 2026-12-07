@@ -235,6 +235,7 @@ pub struct AudioEngine {
     pub state: DaemonState,
     pub queue: Vec<u32>,
     pub sleep_deadline: Option<Instant>,
+    last_proc_read: Instant,
 }
 
 impl AudioEngine {
@@ -401,6 +402,7 @@ impl AudioEngine {
             state,
             queue: Vec::new(),
             sleep_deadline: None,
+            last_proc_read: Instant::now(),
         };
         eng.atomics
             .volume_bits
@@ -1006,40 +1008,45 @@ impl AudioEngine {
         self.state.vu_peak_l = self.atomics.vu_peak_l.load(Ordering::Acquire);
         self.state.vu_peak_r = self.atomics.vu_peak_r.load(Ordering::Acquire);
         self.state.dynamic_range_db = f32::from_bits(self.atomics.dr_db_bits.load(Ordering::Acquire));
-        let mut raw_ring = [0.0_f32; 128];
-        for (i, src) in self.atomics.spectrum_bands.iter().enumerate() {
-            let s = f32::from_bits(src.load(Ordering::Relaxed));
-            if let Some(d0) = raw_ring.get_mut(i * 2) {
-                *d0 = s;
-            }
-            if let Some(d1) = raw_ring.get_mut(i * 2 + 1) {
-                *d1 = s;
-            }
-        }
-        let mut bins = [0_u8; 64];
-        compute_64_band_spectrum(&raw_ring, 0, &mut bins);
-        if self.state.spectrum_64.len() != 64 {
-            self.state.spectrum_64.resize(64, 0);
-        }
-        for (dst, &val) in self.state.spectrum_64.iter_mut().zip(bins.iter()) {
-            *dst = val;
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(status) = fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb_str) = rest.split_whitespace().next() {
-                        if let Ok(kb) = kb_str.parse::<f32>() {
-                            self.state.daemon_ram_mb = kb / 1024.0;
-                        }
-                    }
-                    break;
+        if self.state.is_playing {
+            let mut raw_ring = [0.0_f32; 128];
+            for (i, src) in self.atomics.spectrum_bands.iter().enumerate() {
+                let s = f32::from_bits(src.load(Ordering::Relaxed));
+                if let Some(d0) = raw_ring.get_mut(i * 2) {
+                    *d0 = s;
+                }
+                if let Some(d1) = raw_ring.get_mut(i * 2 + 1) {
+                    *d1 = s;
                 }
             }
+            let mut bins = [0_u8; 64];
+            compute_64_band_spectrum(&raw_ring, 0, &mut bins);
+            if self.state.spectrum_64.len() != 64 {
+                self.state.spectrum_64.resize(64, 0);
+            }
+            for (dst, &val) in self.state.spectrum_64.iter_mut().zip(bins.iter()) {
+                *dst = val;
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.state.daemon_ram_mb = 18.4;
+        if self.last_proc_read.elapsed() >= Duration::from_secs(1) {
+            self.last_proc_read = Instant::now();
+            #[cfg(target_os = "linux")]
+            if let Ok(status) = fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("VmRSS:") {
+                        if let Some(kb_str) = rest.split_whitespace().next() {
+                            if let Ok(kb) = kb_str.parse::<f32>() {
+                                self.state.daemon_ram_mb = kb / 1024.0;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.state.daemon_ram_mb = 18.4;
+            }
         }
         self.state.daemon_cpu_pct = if self.state.is_playing {
             if self.state.bit_perfect { 2.8 } else { 4.2 }
