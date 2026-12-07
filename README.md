@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/version-0.2.1-blueviolet.svg" alt="Version 0.2.1" />
   <img src="https://img.shields.io/badge/rust-2021-orange.svg" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/target-aarch64--linux--gnu-blue.svg" alt="ARM64 Linux" />
   <img src="https://img.shields.io/badge/device-TrimUI%20Brick%20Pro-blueviolet.svg" alt="TrimUI Brick Pro" />
@@ -41,6 +42,34 @@
 - **8 Now Playing Viewing Modes:** `Split View`, `Only Lyrics`, `Theatre View`, `Visualizer Studio` (64-band FFT Spectrum Bars / Oscilloscope Wave / Radial Halo), `Dual Analog VU Meter` (ballistic needles + `PEAK` LEDs), `Walkman Cassette Tape`, `Vinyl Turntable` (33⅓ RPM + progress tonearm), and `Audiophile Telemetry`.
 - **Thermal & Battery Friendly:** Eco/Cool 30fps frame pacing, automatic CPU governor scaling, and Linux display backlight blanking (`Auto Screen Off` / `Screen Off Now`) while keeping audio alive.
 - **51 Curated Themes & Bilingual UI:** Instant zero-allocation **English / Tiếng Việt** language switching (persisted to `settings.toml`), **51 themes across 6 design categories** with a live-preview Swatch Gallery, 10-band 64-bit Parametric EQ / AutoEQ, and 6 interactive Settings tabs.
+
+---
+
+## 8 Now Playing Viewing Modes (`Y` to Cycle)
+
+| Mode | Highlights |
+| :--- | :--- |
+| **Split View** | Liner Editorial layout: 340px SDF cover art, lossless/DAC pills, progress bar & Spicy Lyrics |
+| **Only Lyrics** | Fullscreen `1024×768` word-by-word karaoke sweep & `1.04×` pop over orbital blurred backdrop |
+| **Theatre View** | Distraction-free stage: hides all HUD/bars, shows large art + 3 floating lyric lines (any key wakes HUD for 3s) |
+| **Visualizer Studio** | 60fps 64-band FFT spectrum (`Spectrum Bars`, `Oscilloscope Wave`, `Radial Halo`) from `xincedd` ring buffer |
+| **Dual Analog VU** | Mechanical L/R needles with realistic ballistic rise/fall physics, `dBFS` scale & `PEAK` LEDs |
+| **Walkman Cassette** | 60fps spinning cassette reels with shell palette matching `Hi-Res` / `Lossless` / `Normal` |
+| **Vinyl Turntable** | 33⅓ RPM spinning vinyl disc with center album-art label & progress-tracking tonearm |
+| **Audiophile Telemetry** | Live Bit-Perfect Signal Path, Dynamic Range (`DR`), DAC sample rate, and `xincedd` CPU/RAM stats |
+
+---
+
+## 51 Curated Themes & 6 Interactive Settings Tabs
+
+- **Theme Gallery (51 Themes):** Organized across 6 categories (*Adaptive & Minimal*, *Retro Handhelds*, *Classic Hi-Fi & DAP*, *Developer Palettes*, *Analog & Studio*, *Atmospheric Moods*) with 3-column Color Swatch Cards and instant **Live Preview**.
+- **6 Interactive Settings Tabs (`L1 / R1`):**
+  1. **Audio & DAC Engine:** Output device selector, `Bit-Perfect Exclusive (hw:X,0)` vs `Shared Game-Mix (dmix)`, `Clean & Reset Audio DAC`, Resampler quality, Dithering (`None` / `TPDF` / `Noise Shaping`), Per-Device Profile Memory.
+  2. **DSP & Equalizer:** 10-Band Parametric EQ (`20Hz–20kHz`, `-12..+12 dB`, `Q`), AutoEQ `.txt` loader (`eq_profiles/`), ReplayGain, Preamp, Bauer Crossfeed, Gapless / 1–8s Crossfade.
+  3. **Appearance & Themes:** 51-Theme Gallery, Backdrop Style (`Spicy Blurred Motion` / `Static Ambient Tint` / `Solid Theme Color`), Blur Intensity, Backdrop Dimming (`10%–80%`), Viewing Mode cycle, Visualizer Style & Sensitivity.
+  4. **Typography & Lyrics:** UI Font Scale (`85%–130%`), Lyrics Font Size (`24–46px`), Line Spacing (`1.25x–1.65x`), Alignment (`Left` / `Center`), Word Sweep & Pop toggle, Auto-Fetch priority, Timing Offset (`-1000..+1000 ms`).
+  5. **Library & Playback:** Library Rescan, Sleep Timer (`15–60m`), Resume on Startup, Smart Shuffle Bias, Audio Lab Tester (*Pink/White Noise*, *20Hz–20kHz Sweep*, *L/R*, *Phase*), Eco/Cool Mode & Auto Screen Off.
+  6. **Controls & System:** Instant **English / Tiếng Việt** switch, Gamepad layout & live raw button diagnostic, Haptic Feedback, Key Hold Lock, Screen Off Now, and `xincedd` CPU/RAM Telemetry + Stop Daemon.
 
 ---
 

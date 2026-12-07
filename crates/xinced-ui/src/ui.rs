@@ -602,6 +602,7 @@ impl<'a> AppState<'a> {
 
     pub fn handle_action(&mut self, act: ActionEvent, ipc: &mut IpcClient) -> bool {
         self.last_input_at = Instant::now();
+        self.theatre_wake_at = Instant::now();
 
         if act == ActionEvent::QuitCombo {
             let _ = ipc.request(&ClientRequest::Shutdown);
@@ -2823,10 +2824,12 @@ impl<'a> AppState<'a> {
                 } else {
                     89_u8
                 };
+                let user_scrim =
+                    ((f32::from(self.ui_cfg.backdrop_dimming) / 100.0) * 255.0).round() as u8;
                 let scrim_a = if is_fullscreen {
-                    base_scrim.max(self.lyrics_blur.scrim_alpha())
+                    base_scrim.max(self.lyrics_blur.scrim_alpha()).max(user_scrim)
                 } else {
-                    base_scrim
+                    base_scrim.max(user_scrim)
                 };
                 canvas.set_draw_color(Color::RGBA(6, 6, 12, scrim_a));
                 let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
@@ -3331,10 +3334,15 @@ impl<'a> AppState<'a> {
                 }
             };
 
-            let sz = if is_backing {
-                font_px.saturating_sub(6)
+            let base_sz = if self.np_mode == NowPlayingMode::FullscreenLyrics {
+                self.ui_cfg.lyrics_font_px
             } else {
                 font_px
+            };
+            let sz = if is_backing {
+                base_sz.saturating_sub(6)
+            } else {
+                base_sz
             };
 
             let face = if is_active {
@@ -3350,15 +3358,23 @@ impl<'a> AppState<'a> {
                 for sub_i in 0..self.wrapped_lyrics[i].len() {
                     let sy = cursor_y + (sub_i as i32) * subline_h;
                     let sub_text = &self.wrapped_lyrics[i][sub_i].text;
+                    let line_w = fonts.measure_width(face, f32::from(sz), sub_text) as i32;
+                    let line_x = if self.ui_cfg.lyrics_align_center {
+                        x + ((w - line_w) / 2).max(0)
+                    } else {
+                        x
+                    };
                     if is_active {
-                        if self.wrapped_lyrics[i][sub_i].words.is_empty() {
+                        if self.wrapped_lyrics[i][sub_i].words.is_empty()
+                            || !self.ui_cfg.word_sweep_enabled
+                        {
                             let sweep_px = fonts.measure_width(face, f32::from(sz), sub_text);
                             fonts.draw_karaoke_sweep_line(
                                 canvas,
                                 face,
                                 sz,
                                 sub_text,
-                                x,
+                                line_x,
                                 sy,
                                 sweep_px,
                                 depth_alpha,
@@ -3366,7 +3382,7 @@ impl<'a> AppState<'a> {
                             );
                         } else {
                             // Word-by-word Spicy Lyrics Sweep + 1.04x / -2px Pop
-                            let mut word_x = x;
+                            let mut word_x = line_x;
                             for wi in 0..self.wrapped_lyrics[i][sub_i].words.len() {
                                 let w_start = self.wrapped_lyrics[i][sub_i].words[wi].start_ms;
                                 let w_end = self.wrapped_lyrics[i][sub_i].words[wi].end_ms;
@@ -3382,25 +3398,26 @@ impl<'a> AppState<'a> {
                                     0.0_f32
                                 };
 
-                                let (scale, y_lift, glow_alpha) =
-                                    if pos_ms >= w_start && pos_ms <= w_end {
-                                        let ease_in = (sweep_frac * 4.0).clamp(0.0, 1.0);
-                                        (
-                                            1.0 + 0.04 * ease_in,
-                                            (-2.0 * ease_in).round() as i32,
-                                            (52.0 * ease_in).round() as u8,
-                                        )
-                                    } else if pos_ms > w_end {
-                                        let since = (pos_ms - w_end) as f32 / 180.0;
-                                        let k = (1.0 - since).clamp(0.0, 1.0);
-                                        (
-                                            1.0 + 0.04 * k,
-                                            (-2.0 * k).round() as i32,
-                                            (52.0 * k).round() as u8,
-                                        )
-                                    } else {
-                                        (1.0_f32, 0_i32, 0_u8)
-                                    };
+                                let (scale, y_lift, glow_alpha) = if !self.ui_cfg.word_pop_enabled {
+                                    (1.0_f32, 0_i32, 0_u8)
+                                } else if pos_ms >= w_start && pos_ms <= w_end {
+                                    let ease_in = (sweep_frac * 4.0).clamp(0.0, 1.0);
+                                    (
+                                        1.0 + 0.04 * ease_in,
+                                        (-2.0 * ease_in).round() as i32,
+                                        (52.0 * ease_in).round() as u8,
+                                    )
+                                } else if pos_ms > w_end {
+                                    let since = (pos_ms - w_end) as f32 / 180.0;
+                                    let k = (1.0 - since).clamp(0.0, 1.0);
+                                    (
+                                        1.0 + 0.04 * k,
+                                        (-2.0 * k).round() as i32,
+                                        (52.0 * k).round() as u8,
+                                    )
+                                } else {
+                                    (1.0_f32, 0_i32, 0_u8)
+                                };
 
                                 fonts.draw_word_pop(
                                     canvas,
@@ -3421,7 +3438,7 @@ impl<'a> AppState<'a> {
                         }
                     } else {
                         let col = Color::RGBA(255, 255, 255, depth_alpha);
-                        fonts.draw_text(canvas, face, sz, sub_text, x, sy, col);
+                        fonts.draw_text(canvas, face, sz, sub_text, line_x, sy, col);
                     }
                 }
             }
