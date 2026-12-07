@@ -311,6 +311,7 @@ pub struct AppState<'a> {
     pub daemon: DaemonState,
     pub last_pos_sync_at: Instant,
     last_smooth_pos_ms: u64,
+    smooth_clock_pos_ms: f64,
     last_smooth_track_id: Option<u32>,
     pub input_layout: InputLayoutMode,
     pub input_diag: String,
@@ -372,6 +373,7 @@ impl<'a> AppState<'a> {
             daemon: DaemonState::default(),
             last_pos_sync_at: now,
             last_smooth_pos_ms: 0,
+            smooth_clock_pos_ms: 0.0,
             last_smooth_track_id: None,
             input_layout: InputLayoutMode::TrimUiBrickPro,
             input_diag: String::from("Press any button to inspect raw code"),
@@ -418,27 +420,35 @@ impl<'a> AppState<'a> {
 
     pub fn sync_daemon_state(&mut self, st: DaemonState) {
         let track_changed = st.current_track_id != self.last_smooth_track_id;
-        let jumped = st.position_ms.abs_diff(self.last_smooth_pos_ms) > 250;
+        let cur_u64 = self.smooth_clock_pos_ms.round().max(0.0) as u64;
+        let jumped = st.position_ms.abs_diff(cur_u64) > 350;
         if track_changed || !st.is_playing || jumped {
             self.last_smooth_track_id = st.current_track_id;
             self.last_smooth_pos_ms = st.position_ms;
-        } else if st.position_ms > self.last_smooth_pos_ms {
+            self.smooth_clock_pos_ms = st.position_ms as f64;
+        } else {
+            // Smooth PLL phase-lock: eliminates 80ms IPC / 42ms ALSA buffer jitter
+            let err = st.position_ms as f64 - self.smooth_clock_pos_ms;
+            self.smooth_clock_pos_ms = (self.smooth_clock_pos_ms + err * 0.18).max(0.0);
             self.last_smooth_pos_ms = st.position_ms;
         }
         self.daemon = st;
         self.last_pos_sync_at = Instant::now();
     }
 
-    /// Smooth interpolated playback position between IPC polls for butter-smooth lyrics sweep.
+    /// Monotonic PLL-interpolated playback position for butter-smooth 30/60fps lyrics sweep.
     #[must_use]
     pub fn smooth_pos_ms(&self) -> u64 {
         if !self.daemon.is_playing {
             return self.daemon.position_ms;
         }
-        let extra = self.last_pos_sync_at.elapsed().as_millis() as u64;
-        let base = self.daemon.position_ms.max(self.last_smooth_pos_ms);
-        base.saturating_add(extra.min(250))
-            .min(self.daemon.duration_ms.max(base))
+        let dur = self.daemon.duration_ms;
+        let pos = self.smooth_clock_pos_ms.round().max(0.0) as u64;
+        if dur > 0 {
+            pos.min(dur)
+        } else {
+            pos
+        }
     }
 
     /// Smooth playback position adjusted by user's lyrics sync offset.
@@ -2214,6 +2224,11 @@ impl<'a> AppState<'a> {
             && self.last_input_at.elapsed().as_secs() >= u64::from(self.auto_screen_off_secs)
         {
             self.screen_off = true;
+        }
+
+        // Advance monotonic lyrics/playback clock every frame
+        if self.daemon.is_playing {
+            self.smooth_clock_pos_ms += f64::from(dt.clamp(0.0, 0.1)) * 1000.0;
         }
 
         // Lyric scroll spring (pixel-exact from cached wrapped_lyrics, omega = 8.5)

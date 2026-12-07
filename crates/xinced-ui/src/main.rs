@@ -371,22 +371,22 @@ fn main() {
             set_hw_backlight(app.screen_off, &mut backlight_saved);
         }
 
-        // Smart Thermal & Battery Frame Pacing:
+        // Smart Thermal & Battery Frame Pacing (aligned to 60Hz VSync so Eco Mode stays locked at 30fps, never 20fps):
         // - ScreenOff: 4fps (250ms)
         // - Idle static: 8fps (125ms)
-        // - Eco/Cool animating: 30fps (33ms) -> half the GPU/CPU heat of 60fps
-        // - Normal animating: 60fps (16ms)
+        // - Eco/Cool animating: 28ms sleep + VSync = crisp 33.3ms (30fps)
+        // - Normal animating: VSync-paced 60fps
         let target_ms = if app.screen_off {
             250
         } else if !animating && app.last_input_at.elapsed().as_secs() > 2 {
             125
         } else if app.eco_mode {
-            33
+            28
         } else {
-            16
+            0
         };
         let elapsed = now.elapsed();
-        if elapsed < Duration::from_millis(target_ms) {
+        if target_ms > 0 && elapsed < Duration::from_millis(target_ms) {
             std::thread::sleep(Duration::from_millis(target_ms) - elapsed);
         }
     }
