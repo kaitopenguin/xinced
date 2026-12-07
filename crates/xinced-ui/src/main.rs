@@ -179,6 +179,10 @@ fn main() {
 
     let mut app = AppState::new(empty_cover);
     let mut last_library_rev: u64 = u64::MAX;
+    if ipc.get_state().is_err() {
+        eprintln!("[xinced-ui] stale or unresponsive daemon detected, restarting xincedd...");
+        let _ = ipc.restart_stale_daemon();
+    }
     if let Ok(lib) = ipc.get_library() {
         app.tracks = lib;
         app.rebuild_rows();

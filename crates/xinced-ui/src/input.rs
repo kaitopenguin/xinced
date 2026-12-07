@@ -23,6 +23,8 @@ pub enum ActionEvent {
     L2,
     R2,
     FnHoldToggle,
+    VolUp,
+    VolDown,
     Select,
     Start,
     QuitCombo,
@@ -47,6 +49,8 @@ impl ActionEvent {
             Self::L2 => "L2 (Seek-)",
             Self::R2 => "R2 (Seek+)",
             Self::FnHoldToggle => "Fn (Hold Lock)",
+            Self::VolUp => "Vol+",
+            Self::VolDown => "Vol-",
             Self::Select => "SELECT",
             Self::Start => "START",
             Self::QuitCombo => "Quit App",
@@ -399,6 +403,10 @@ const fn map_keycode(kc: Keycode) -> Option<ActionEvent> {
         Keycode::F3 | Keycode::Mute | Keycode::AudioMute | Keycode::H => {
             Some(ActionEvent::FnHoldToggle)
         }
+        Keycode::VolumeUp | Keycode::Plus | Keycode::Equals | Keycode::KpPlus => {
+            Some(ActionEvent::VolUp)
+        }
+        Keycode::VolumeDown | Keycode::Minus | Keycode::KpMinus => Some(ActionEvent::VolDown),
         Keycode::Q => Some(ActionEvent::L1),
         Keycode::E => Some(ActionEvent::R1),
         Keycode::Num1 => Some(ActionEvent::L2),

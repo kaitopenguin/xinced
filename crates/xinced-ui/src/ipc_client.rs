@@ -23,6 +23,26 @@ impl IpcClient {
         Self { stream: None }
     }
 
+    pub fn restart_stale_daemon(&mut self) -> Result<(), IpcError> {
+        self.stream = None;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("taskkill")
+                .args(["/F", "/IM", "xincedd.exe"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("killall").args(["-9", "xincedd"]).status();
+            let _ = std::fs::remove_file(xinced_proto::UNIX_IPC_PATH);
+        }
+        thread::sleep(Duration::from_millis(250));
+        self.ensure_connected_or_spawn()
+    }
+
     pub fn ensure_connected_or_spawn(&mut self) -> Result<(), IpcError> {
         if self.connect().is_ok() {
             return Ok(());

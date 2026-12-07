@@ -643,6 +643,17 @@ impl<'a> AppState<'a> {
             return true;
         }
 
+        if act == ActionEvent::VolUp || act == ActionEvent::VolDown {
+            let delta = if act == ActionEvent::VolUp { 0.05 } else { -0.05 };
+            let v = (self.daemon.volume + delta).clamp(0.0, 1.0);
+            if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetVolume(v)) {
+                let pct = (st.volume * 100.0).round() as u32;
+                self.sync_daemon_state(st);
+                self.set_toast(format!("Volume {pct}%"));
+            }
+            return false;
+        }
+
         // Overlay routing first
         match self.overlay.clone() {
             OverlayModal::EqDsp { row } => {
@@ -1427,7 +1438,18 @@ impl<'a> AppState<'a> {
 
             // 3. Appearance & Themes
             (SettingsTab::Appearance, 0) => {
-                self.overlay = OverlayModal::Theme { row: self.theme.index() };
+                if dir == 0 {
+                    self.overlay = OverlayModal::Theme { row: self.theme.index() };
+                } else {
+                    self.theme = if dir > 0 {
+                        self.theme.next()
+                    } else {
+                        self.theme.prev()
+                    };
+                    self.backdrop_dirty = true;
+                    self.save_ui_settings();
+                    self.set_toast(format!("Theme: {}", self.theme.label()));
+                }
             }
             (SettingsTab::Appearance, 1) => {
                 self.backdrop_style = if dir >= 0 {
@@ -1675,10 +1697,13 @@ impl<'a> AppState<'a> {
                 row = (row + 1) % cnt;
             }
             ActionEvent::Left => self.adjust_setting_row(tab, row, -1, ipc),
-            ActionEvent::Right | ActionEvent::A => self.adjust_setting_row(tab, row, 1, ipc),
+            ActionEvent::Right => self.adjust_setting_row(tab, row, 1, ipc),
+            ActionEvent::A => self.adjust_setting_row(tab, row, 0, ipc),
             _ => {}
         }
-        self.overlay = OverlayModal::Settings { tab, row };
+        if matches!(self.overlay, OverlayModal::Settings { .. }) {
+            self.overlay = OverlayModal::Settings { tab, row };
+        }
     }
 
     fn handle_theme_action(&mut self, act: ActionEvent, mut row: usize) {
