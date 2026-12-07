@@ -1006,16 +1006,23 @@ impl AudioEngine {
         self.state.vu_peak_l = self.atomics.vu_peak_l.load(Ordering::Acquire);
         self.state.vu_peak_r = self.atomics.vu_peak_r.load(Ordering::Acquire);
         self.state.dynamic_range_db = f32::from_bits(self.atomics.dr_db_bits.load(Ordering::Acquire));
+        let mut raw_ring = [0.0_f32; 128];
+        for (i, src) in self.atomics.spectrum_bands.iter().enumerate() {
+            let s = f32::from_bits(src.load(Ordering::Relaxed));
+            if let Some(d0) = raw_ring.get_mut(i * 2) {
+                *d0 = s;
+            }
+            if let Some(d1) = raw_ring.get_mut(i * 2 + 1) {
+                *d1 = s;
+            }
+        }
+        let mut bins = [0_u8; 64];
+        compute_64_band_spectrum(&raw_ring, 0, &mut bins);
         if self.state.spectrum_64.len() != 64 {
             self.state.spectrum_64.resize(64, 0);
         }
-        for (dst, src) in self
-            .state
-            .spectrum_64
-            .iter_mut()
-            .zip(self.atomics.spectrum_bands.iter())
-        {
-            *dst = src.load(Ordering::Relaxed).min(255) as u8;
+        for (dst, &val) in self.state.spectrum_64.iter_mut().zip(bins.iter()) {
+            *dst = val;
         }
         #[cfg(target_os = "linux")]
         if let Ok(status) = fs::read_to_string("/proc/self/status") {
@@ -1425,10 +1432,10 @@ where
                     sum_sq_r += out_r * out_r;
                     peak_l = peak_l.max(out_l.abs());
                     peak_r = peak_r.max(out_r.abs());
-                    if let Some(slot) = fft_ring.get_mut(fft_pos) {
+                    if let Some(slot) = fft_ring.get_mut(fft_pos & 63) {
                         *slot = ((out_l + out_r) * 0.5) as f32;
                     }
-                    fft_pos = (fft_pos + 1) & 127;
+                    fft_pos = (fft_pos + 1) & 63;
                     if ch_count == 1 {
                         if let Some(cell) = data.get_mut(base) {
                             *cell = convert(f64::midpoint(out_l, out_r), &mut dither);
@@ -1475,10 +1482,9 @@ where
                     atomics.vu_peak_r.store(peak_r >= 0.98, Ordering::Relaxed);
                     atomics.dr_db_bits.store(dr.to_bits(), Ordering::Relaxed);
 
-                    let mut bins = [0_u8; 64];
-                    compute_64_band_spectrum(&fft_ring, fft_pos, &mut bins);
-                    for (dst, &val) in atomics.spectrum_bands.iter().zip(bins.iter()) {
-                        dst.store(u32::from(val), Ordering::Relaxed);
+                    for (i, dst) in atomics.spectrum_bands.iter().enumerate() {
+                        let s = fft_ring.get((fft_pos + i) & 63).copied().unwrap_or(0.0);
+                        dst.store(s.to_bits(), Ordering::Relaxed);
                     }
                 }
             },

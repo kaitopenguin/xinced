@@ -2270,6 +2270,7 @@ impl<'a> AppState<'a> {
 
         if self.screen == Screen::NowPlaying
             && !self.screen_off
+            && !self.eco_mode
             && self.backdrop_style == BackdropStyle::SpicyBlurredMotion
             && self.np_mode != NowPlayingMode::Cassette
         {
@@ -2786,6 +2787,30 @@ impl<'a> AppState<'a> {
                         ));
                         let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
                     }
+                }
+            }
+            BackdropStyle::SpicyBlurredMotion if self.eco_mode => {
+                // Eco Mode: fast single-pass 1024x768 pre-blurred backdrop (7x less GPU fillrate)
+                let bg_tex = if is_fullscreen {
+                    &self.cover.backdrop_full
+                } else {
+                    &self.cover.backdrop
+                };
+                let _ = canvas.copy(
+                    bg_tex,
+                    None,
+                    Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)),
+                );
+                let user_scrim =
+                    ((f32::from(self.ui_cfg.backdrop_dimming) / 100.0) * 255.0).round() as u8;
+                let scrim_a = if is_fullscreen {
+                    self.lyrics_blur.scrim_alpha().max(user_scrim)
+                } else {
+                    user_scrim / 2
+                };
+                if scrim_a > 0 {
+                    canvas.set_draw_color(Color::RGBA(6, 6, 12, scrim_a));
+                    let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
                 }
             }
             BackdropStyle::SpicyBlurredMotion => {
@@ -3392,8 +3417,45 @@ impl<'a> AppState<'a> {
                     if is_active {
                         if self.wrapped_lyrics[i][sub_i].words.is_empty()
                             || !self.ui_cfg.word_sweep_enabled
+                            || self.eco_mode
+                            || !self.ui_cfg.word_pop_enabled
                         {
-                            let sweep_px = fonts.measure_width(face, f32::from(sz), sub_text);
+                            let sweep_px = if self.wrapped_lyrics[i][sub_i].words.is_empty()
+                                || !self.ui_cfg.word_sweep_enabled
+                            {
+                                fonts.measure_width(face, f32::from(sz), sub_text)
+                            } else {
+                                let mut prefix = String::with_capacity(sub_text.len());
+                                let mut px = 0_u32;
+                                for word in &self.wrapped_lyrics[i][sub_i].words {
+                                    let before_w = if prefix.is_empty() {
+                                        0
+                                    } else {
+                                        fonts.measure_width(face, f32::from(sz), prefix.trim_end())
+                                    };
+                                    prefix.push_str(&word.text);
+                                    let after_w = fonts.measure_width(
+                                        face,
+                                        f32::from(sz),
+                                        prefix.trim_end(),
+                                    );
+                                    if pos_ms >= word.end_ms {
+                                        px = after_w;
+                                    } else if pos_ms > word.start_ms {
+                                        let span =
+                                            word.end_ms.saturating_sub(word.start_ms).max(1) as f32;
+                                        let frac =
+                                            ((pos_ms - word.start_ms) as f32 / span).clamp(0.0, 1.0);
+                                        let delta = after_w.saturating_sub(before_w) as f32;
+                                        px = before_w + (delta * frac).round() as u32;
+                                        break;
+                                    } else {
+                                        px = before_w;
+                                        break;
+                                    }
+                                }
+                                px
+                            };
                             fonts.draw_karaoke_sweep_line(
                                 canvas,
                                 face,

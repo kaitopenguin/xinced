@@ -93,6 +93,7 @@ fn main() {
             return;
         }
     };
+    let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
 
     #[cfg(windows)]
     let total_w = (WIN_W + emulator_panel::PANEL_W) as u32;
