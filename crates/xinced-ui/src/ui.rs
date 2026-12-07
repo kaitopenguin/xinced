@@ -1,4 +1,5 @@
 use crate::assets::{CoverArtBundle, IconSet};
+use crate::i18n::{self, BackdropStyle, Language, UiSettings};
 use crate::input::{ActionEvent, InputLayoutMode};
 use crate::ipc_client::IpcClient;
 use crate::lyrics::{load_lyrics_for_track_meta, LyricLine, LyricWord, ParsedLyrics};
@@ -71,6 +72,18 @@ impl LibraryTab {
             Self::Artists => "Artists",
             Self::Songs => "Songs",
             Self::SmartLists => "Smart Lists",
+        }
+    }
+
+    #[must_use]
+    pub const fn label_with(self, lang: Language) -> &'static str {
+        let s = i18n::strings(lang);
+        match self {
+            Self::Folders => s.folders,
+            Self::Albums => s.albums,
+            Self::Artists => s.artists,
+            Self::Songs => s.songs,
+            Self::SmartLists => s.smart_lists,
         }
     }
 
@@ -155,11 +168,24 @@ impl SettingsTab {
     }
 
     #[must_use]
+    pub const fn label_with(self, lang: Language) -> &'static str {
+        let s = i18n::strings(lang);
+        match self {
+            Self::AudioDac => s.tab_audio_dac,
+            Self::AudioLab => s.tab_audio_lab,
+            Self::Appearance => s.tab_appearance,
+            Self::Lyrics => s.tab_lyrics,
+            Self::PowerCool => s.tab_power_cool,
+            Self::Controls => s.tab_controls,
+        }
+    }
+
+    #[must_use]
     pub const fn row_count(self) -> usize {
         match self {
             Self::AudioDac => 6,
             Self::AudioLab => 6,
-            Self::Appearance => 3,
+            Self::Appearance => 5,
             Self::Lyrics => 2,
             Self::PowerCool => 4,
             Self::Controls => 2,
@@ -228,6 +254,12 @@ pub struct AppState<'a> {
     wrapped_cache_key: Option<(u32, NowPlayingMode)>,
     pub cover: CoverArtBundle<'a>,
     pub theme: ThemeId,
+    pub language: Language,
+    pub backdrop_style: BackdropStyle,
+    pub orbital_time: f32,
+    active_lyric_line_id: Option<usize>,
+    past_lyric_line_id: Option<usize>,
+    past_line_fade_at: Instant,
     pub lyrics_blur: LyricsBlurLevel,
     pub lyrics_offset_ms: i64,
     pub eco_mode: bool,
@@ -242,6 +274,7 @@ pub struct AppState<'a> {
 impl<'a> AppState<'a> {
     pub fn new(cover: CoverArtBundle<'a>) -> Self {
         let now = Instant::now();
+        let ui_cfg = UiSettings::load();
         Self {
             screen: Screen::Library,
             np_mode: NowPlayingMode::SplitView,
@@ -277,6 +310,12 @@ impl<'a> AppState<'a> {
             wrapped_cache_key: None,
             cover,
             theme: ThemeId::Violet,
+            language: ui_cfg.language,
+            backdrop_style: ui_cfg.backdrop_style,
+            orbital_time: 0.0,
+            active_lyric_line_id: None,
+            past_lyric_line_id: None,
+            past_line_fade_at: now,
             lyrics_blur: LyricsBlurLevel::Deep,
             lyrics_offset_ms: 0,
             eco_mode: true,
@@ -291,6 +330,14 @@ impl<'a> AppState<'a> {
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn save_ui_settings(&self) {
+        UiSettings {
+            language: self.language,
+            backdrop_style: self.backdrop_style,
+        }
+        .save();
     }
 
     pub fn sync_daemon_state(&mut self, st: DaemonState) {
@@ -424,6 +471,11 @@ impl<'a> AppState<'a> {
                 }
             }
             LibraryTab::SmartLists => {
+                let s = i18n::strings(self.language);
+                let unit = match self.language {
+                    Language::En => "tracks",
+                    Language::Vi => "bài",
+                };
                 let favs: Vec<u32> = self
                     .tracks
                     .iter()
@@ -431,8 +483,8 @@ impl<'a> AppState<'a> {
                     .map(|t| t.id)
                     .collect();
                 self.rows.push(ListRow::Group {
-                    title: "Favorites".to_string(),
-                    subtitle: format!("{} tracks", favs.len()),
+                    title: s.favorites.to_string(),
+                    subtitle: format!("{} {unit}", favs.len()),
                     track_ids: favs,
                 });
 
@@ -440,8 +492,8 @@ impl<'a> AppState<'a> {
                 most.sort_by(|a, b| b.play_count.cmp(&a.play_count));
                 let most_ids: Vec<u32> = most.iter().take(50).map(|t| t.id).collect();
                 self.rows.push(ListRow::Group {
-                    title: "Most Played".to_string(),
-                    subtitle: format!("{} tracks", most_ids.len()),
+                    title: s.most_played.to_string(),
+                    subtitle: format!("{} {unit}", most_ids.len()),
                     track_ids: most_ids,
                 });
 
@@ -449,8 +501,8 @@ impl<'a> AppState<'a> {
                 recent_add.sort_by(|a, b| b.added_ts.cmp(&a.added_ts));
                 let ra_ids: Vec<u32> = recent_add.iter().take(50).map(|t| t.id).collect();
                 self.rows.push(ListRow::Group {
-                    title: "Recently Added".to_string(),
-                    subtitle: format!("{} tracks", ra_ids.len()),
+                    title: s.recently_added.to_string(),
+                    subtitle: format!("{} {unit}", ra_ids.len()),
                     track_ids: ra_ids,
                 });
 
@@ -463,8 +515,8 @@ impl<'a> AppState<'a> {
                     .map(|t| t.id)
                     .collect();
                 self.rows.push(ListRow::Group {
-                    title: "Recently Played".to_string(),
-                    subtitle: format!("{} tracks", rp_ids.len()),
+                    title: s.recently_played.to_string(),
+                    subtitle: format!("{} {unit}", rp_ids.len()),
                     track_ids: rp_ids,
                 });
             }
@@ -1271,18 +1323,49 @@ impl<'a> AppState<'a> {
                     self.theme.prev()
                 };
                 self.backdrop_dirty = true;
-                self.set_toast(format!("Theme: {}", self.theme.label()));
+                self.set_toast(format!(
+                    "{}: {}",
+                    i18n::strings(self.language).theme_label,
+                    self.theme.label()
+                ));
             }
             (SettingsTab::Appearance, 1) => {
+                self.backdrop_style = if dir >= 0 {
+                    self.backdrop_style.next()
+                } else {
+                    self.backdrop_style.prev()
+                };
+                self.save_ui_settings();
+                self.set_toast(format!(
+                    "{}: {}",
+                    i18n::strings(self.language).backdrop_label,
+                    self.backdrop_style.label(self.language)
+                ));
+            }
+            (SettingsTab::Appearance, 2) => {
                 self.lyrics_blur = if dir >= 0 {
                     self.lyrics_blur.next()
                 } else {
                     self.lyrics_blur.prev()
                 };
                 self.backdrop_dirty = true;
-                self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                self.set_toast(format!(
+                    "{}: {}",
+                    i18n::strings(self.language).blur_label,
+                    self.lyrics_blur.label()
+                ));
             }
-            (SettingsTab::Appearance, 2) => {
+            (SettingsTab::Appearance, 3) => {
+                self.language = self.language.toggle();
+                self.save_ui_settings();
+                self.rebuild_rows();
+                self.set_toast(format!(
+                    "{}: {}",
+                    i18n::strings(self.language).language_label,
+                    self.language.label()
+                ));
+            }
+            (SettingsTab::Appearance, 4) => {
                 if let Ok(DaemonResponse::Library(v)) = ipc.request(&ClientRequest::RescanLibrary) {
                     self.tracks = v;
                     self.loaded_lyrics_track = 0;
@@ -1890,7 +1973,20 @@ impl<'a> AppState<'a> {
         // Lyric scroll spring (pixel-exact from cached wrapped_lyrics, omega = 8.5)
         self.ensure_wrapped_lyrics(fonts);
         let pos_ms = self.lyrics_pos_ms();
-        if let Some(active) = self.lyrics.active_line_index(pos_ms) {
+        let active = self.lyrics.active_line_index(pos_ms);
+        if active != self.active_lyric_line_id {
+            self.past_lyric_line_id = self.active_lyric_line_id;
+            self.active_lyric_line_id = active;
+            self.past_line_fade_at = Instant::now();
+        }
+        if self.past_lyric_line_id.is_some()
+            && self.past_line_fade_at.elapsed().as_millis() < 320
+            && self.screen == Screen::NowPlaying
+            && !self.screen_off
+        {
+            animating = true;
+        }
+        if let Some(active) = active {
             let (_, _, _, _, _, subline_h, para_gap) = lyric_pane_layout(self.np_mode);
             let mut y_acc = 0.0_f32;
             for (idx, wrapped) in self.wrapped_lyrics.iter().enumerate() {
@@ -1911,6 +2007,15 @@ impl<'a> AppState<'a> {
         // Cassette rotation at 60fps when playing
         if self.daemon.is_playing && self.np_mode == NowPlayingMode::Cassette {
             self.cassette_angle = (self.cassette_angle + f64::from(dt) * 1.8) % (2.0 * PI);
+            animating = true;
+        }
+
+        if self.screen == Screen::NowPlaying
+            && !self.screen_off
+            && self.backdrop_style == BackdropStyle::SpicyBlurredMotion
+            && self.np_mode != NowPlayingMode::Cassette
+        {
+            self.orbital_time += dt;
             animating = true;
         }
 
@@ -2136,31 +2241,40 @@ impl<'a> AppState<'a> {
         );
 
         // Editorial Header
+        let s = i18n::strings(self.language);
         let header_x = 96;
         let title_str = self
             .group_filter
             .as_deref()
-            .unwrap_or_else(|| self.lib_tab.label());
+            .unwrap_or_else(|| self.lib_tab.label_with(self.language));
         fonts.draw_text(canvas, FontFace::InterBold, 34, title_str, header_x, 32, th.text_primary);
 
         let sub = if self.search_query.is_empty() {
+            let (items_lbl, sort_lbl) = match self.language {
+                Language::En => ("items", "Sort"),
+                Language::Vi => ("mục", "Sắp xếp"),
+            };
             format!(
-                "{} items · Sort: {} · {}",
+                "{} {items_lbl} · {sort_lbl}: {} · {}",
                 self.rows.len(),
                 self.sort_order.label(),
                 self.theme.label()
             )
         } else {
+            let (search_lbl, match_lbl) = match self.language {
+                Language::En => ("Search", "matches"),
+                Language::Vi => ("Tìm", "kết quả"),
+            };
             format!(
-                "Search: \"{}\" · {} matches",
+                "{search_lbl}: \"{}\" · {} {match_lbl}",
                 self.search_query,
-                self.rows.len()
+                self.rows.len(),
             )
         };
         fonts.draw_text(canvas, FontFace::InterRegular, 14, &sub, header_x, 78, th.text_muted);
 
         // Visible clickable Theme selector pill in Library top-right
-        let theme_lbl = format!("Theme: {}", self.theme.label());
+        let theme_lbl = format!("{}: {}", s.theme_label, self.theme.label());
         let tp_w = (fonts.measure_width(FontFace::InterSemiBold, 13.0, &theme_lbl) as i32 + 40).max(168);
         let tp_x = WIN_W - tp_w - 28;
         fill_rounded_rect_aa(canvas, tp_x, 36, tp_w, 34, 17, th.pill_bg);
@@ -2371,23 +2485,117 @@ impl<'a> AppState<'a> {
         }
     }
 
+    fn render_orbital_backdrop(&mut self, canvas: &mut Canvas<Window>, is_fullscreen: bool) {
+        let th = self.theme.colors();
+        match self.backdrop_style {
+            BackdropStyle::SolidThemeColor => {
+                canvas.set_draw_color(th.bg_base);
+                let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+            }
+            BackdropStyle::StaticAmbientTint => {
+                let bg_tex = if is_fullscreen {
+                    &self.cover.backdrop_full
+                } else {
+                    &self.cover.backdrop
+                };
+                let _ = canvas.copy(
+                    bg_tex,
+                    None,
+                    Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)),
+                );
+                if is_fullscreen {
+                    let scrim_a = self.lyrics_blur.scrim_alpha();
+                    if scrim_a > 0 {
+                        canvas.set_draw_color(Color::RGBA(
+                            th.bg_base.r,
+                            th.bg_base.g,
+                            th.bg_base.b,
+                            scrim_a,
+                        ));
+                        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+                    }
+                }
+            }
+            BackdropStyle::SpicyBlurredMotion => {
+                canvas.set_draw_color(th.bg_base);
+                let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+                let t = self.orbital_time;
+                // Layer 1: 1.65x scale, +0.04 rad/s rotation + Lissajous drift
+                let size1 = (WIN_W as f32 * 1.65).round() as u32;
+                let dx1 = (t * 0.25).sin() * 45.0;
+                let dy1 = (t * 0.20).cos() * 35.0;
+                let cx1 = (WIN_W as f32 * 0.5 + dx1).round() as i32;
+                let cy1 = (WIN_H as f32 * 0.5 + dy1).round() as i32;
+                let angle1 = f64::from(t * 0.04).to_degrees();
+                self.cover.orbital_64.set_alpha_mod(255);
+                let _ = canvas.copy_ex(
+                    &self.cover.orbital_64,
+                    None,
+                    Some(Rect::new(
+                        cx1 - (size1 as i32 / 2),
+                        cy1 - (size1 as i32 / 2),
+                        size1,
+                        size1,
+                    )),
+                    angle1,
+                    None,
+                    false,
+                    false,
+                );
+
+                // Layer 2: 1.85x scale, -0.03 rad/s counter-rotation at alpha=110
+                let size2 = (WIN_W as f32 * 1.85).round() as u32;
+                let dx2 = (t * 0.18).cos() * -35.0;
+                let dy2 = (t * 0.22).sin() * 30.0;
+                let cx2 = (WIN_W as f32 * 0.5 + dx2).round() as i32;
+                let cy2 = (WIN_H as f32 * 0.5 + dy2).round() as i32;
+                let angle2 = -f64::from(t * 0.03).to_degrees();
+                self.cover.orbital_64.set_alpha_mod(110);
+                let _ = canvas.copy_ex(
+                    &self.cover.orbital_64,
+                    None,
+                    Some(Rect::new(
+                        cx2 - (size2 as i32 / 2),
+                        cy2 - (size2 as i32 / 2),
+                        size2,
+                        size2,
+                    )),
+                    angle2,
+                    None,
+                    false,
+                    false,
+                );
+                self.cover.orbital_64.set_alpha_mod(255);
+
+                // Adaptive Luminance Scrim (0.35..0.55) ensuring crisp white lyric contrast
+                let lum = self.cover.avg_luminance;
+                let base_scrim = if lum > 0.55 {
+                    140_u8
+                } else if lum > 0.35 {
+                    112_u8
+                } else {
+                    89_u8
+                };
+                let scrim_a = if is_fullscreen {
+                    base_scrim.max(self.lyrics_blur.scrim_alpha())
+                } else {
+                    base_scrim
+                };
+                canvas.set_draw_color(Color::RGBA(6, 6, 12, scrim_a));
+                let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+            }
+        }
+    }
+
     fn render_now_playing(
         &mut self,
         canvas: &mut Canvas<Window>,
         fonts: &mut FontEngine<'a>,
         icons: &mut IconSet<'a>,
     ) {
-        // Full-bleed Liner Gaussian blurred backdrop (deeper blur in Fullscreen Lyrics)
-        let bg_tex = if self.np_mode == NowPlayingMode::FullscreenLyrics {
-            &self.cover.backdrop_full
-        } else {
-            &self.cover.backdrop
-        };
-        let _ = canvas.copy(
-            bg_tex,
-            None,
-            Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)),
-        );
+        let is_full = self.np_mode == NowPlayingMode::FullscreenLyrics;
+        self.render_orbital_backdrop(canvas, is_full);
 
         match self.np_mode {
             NowPlayingMode::SplitView => self.render_split_view(canvas, fonts, icons),
@@ -2403,12 +2611,16 @@ impl<'a> AppState<'a> {
         icons: &mut IconSet<'a>,
     ) {
         let th = self.theme.colors();
+        let nothing_msg = match self.language {
+            Language::En => "Nothing Playing — Press B/X to browse library",
+            Language::Vi => "Chưa phát nhạc — Nhấn B/X để duyệt thư viện",
+        };
         let Some(tr) = self.current_track().cloned() else {
             fonts.draw_text(
                 canvas,
                 FontFace::InterSemiBold,
                 22,
-                "Nothing Playing — Press B/X to browse library",
+                nothing_msg,
                 220,
                 360,
                 th.text_primary,
@@ -2628,13 +2840,6 @@ impl<'a> AppState<'a> {
         };
         let th = self.theme.colors();
 
-        // Frosted glass scrim over Gaussian-blurred backdrop_full
-        let scrim_a = self.lyrics_blur.scrim_alpha();
-        if scrim_a > 0 {
-            canvas.set_draw_color(Color::RGBA(th.bg_base.r, th.bg_base.g, th.bg_base.b, scrim_a));
-            let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
-        }
-
         // Top HUD (56px)
         canvas.set_draw_color(Color::RGBA(th.rail_bg.r, th.rail_bg.g, th.rail_bg.b, 185));
         let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, 56));
@@ -2760,11 +2965,12 @@ impl<'a> AppState<'a> {
     ) {
         if self.lyrics.lines.is_empty() {
             let th = self.theme.colors();
+            let s = i18n::strings(self.language);
             fonts.draw_text(
                 canvas,
                 FontFace::InterSemiBold,
                 22,
-                "No synced lyrics (.ttml / .elrc / .lrc) found",
+                s.no_lyrics_found,
                 x,
                 y + h / 2 - 20,
                 th.text_dim,
@@ -2777,6 +2983,7 @@ impl<'a> AppState<'a> {
         let active_idx = self.lyrics.active_line_index(pos_ms);
         let center_y = y + h / 3;
         let scroll_y = self.lyric_scroll.value.round() as i32;
+        let past_fade_t = (self.past_line_fade_at.elapsed().as_secs_f32() / 0.30).clamp(0.0, 1.0);
 
         let mut cursor_y = center_y - scroll_y;
         let line_count = self.lyrics.lines.len().min(self.wrapped_lyrics.len());
@@ -2785,13 +2992,19 @@ impl<'a> AppState<'a> {
             let is_backing = self.lyrics.lines[i].is_backing;
             let is_active = active_idx == Some(i);
             let dist = active_idx.map_or(i as i32, |a| (i as i32) - (a as i32));
-            let abs_dist = dist.abs();
-            let depth_alpha: u8 = match abs_dist {
-                0 => 110,
-                1 => 115,
-                2 => 82,
-                3 => 56,
-                _ => 36,
+            let depth_alpha: u8 = if is_active {
+                97 // 0.38 unsung alpha
+            } else if self.past_lyric_line_id == Some(i) && dist < 0 {
+                // Smooth 300ms fade from 100% -> 0.28 (72)
+                (255.0 - (255.0 - 72.0) * past_fade_t).round() as u8
+            } else if dist < 0 {
+                72 // 0.28 past lines
+            } else {
+                match dist {
+                    1 => 107, // 0.42
+                    2 => 72,  // 0.28
+                    _ => 38,  // 0.15
+                }
             };
 
             let sz = if is_backing {
@@ -2814,49 +3027,74 @@ impl<'a> AppState<'a> {
                     let sy = cursor_y + (sub_i as i32) * subline_h;
                     let sub_text = &self.wrapped_lyrics[i][sub_i].text;
                     if is_active {
-                        let sweep_px = if self.wrapped_lyrics[i][sub_i].words.is_empty() {
-                            fonts.measure_width(face, f32::from(sz), sub_text)
+                        if self.wrapped_lyrics[i][sub_i].words.is_empty() {
+                            let sweep_px = fonts.measure_width(face, f32::from(sz), sub_text);
+                            fonts.draw_karaoke_sweep_line(
+                                canvas,
+                                face,
+                                sz,
+                                sub_text,
+                                x,
+                                sy,
+                                sweep_px,
+                                depth_alpha,
+                                255,
+                            );
                         } else {
-                            let mut prefix = String::with_capacity(sub_text.len());
-                            let mut px = 0_u32;
-                            for word in &self.wrapped_lyrics[i][sub_i].words {
-                                let before_w = if prefix.is_empty() {
-                                    0
+                            // Word-by-word Spicy Lyrics Sweep + 1.04x / -2px Pop
+                            let mut word_x = x;
+                            for wi in 0..self.wrapped_lyrics[i][sub_i].words.len() {
+                                let w_start = self.wrapped_lyrics[i][sub_i].words[wi].start_ms;
+                                let w_end = self.wrapped_lyrics[i][sub_i].words[wi].end_ms;
+                                let w_text = self.wrapped_lyrics[i][sub_i].words[wi].text.clone();
+                                let w_px = fonts.measure_width(face, f32::from(sz), &w_text) as i32;
+
+                                let sweep_frac = if pos_ms >= w_end {
+                                    1.0_f32
+                                } else if pos_ms > w_start {
+                                    let span = w_end.saturating_sub(w_start).max(1) as f32;
+                                    ((pos_ms - w_start) as f32 / span).clamp(0.0, 1.0)
                                 } else {
-                                    fonts.measure_width(face, f32::from(sz), prefix.trim_end())
+                                    0.0_f32
                                 };
-                                prefix.push_str(&word.text);
-                                let after_w = fonts.measure_width(
+
+                                let (scale, y_lift, glow_alpha) =
+                                    if pos_ms >= w_start && pos_ms <= w_end {
+                                        let ease_in = (sweep_frac * 4.0).clamp(0.0, 1.0);
+                                        (
+                                            1.0 + 0.04 * ease_in,
+                                            (-2.0 * ease_in).round() as i32,
+                                            (52.0 * ease_in).round() as u8,
+                                        )
+                                    } else if pos_ms > w_end {
+                                        let since = (pos_ms - w_end) as f32 / 180.0;
+                                        let k = (1.0 - since).clamp(0.0, 1.0);
+                                        (
+                                            1.0 + 0.04 * k,
+                                            (-2.0 * k).round() as i32,
+                                            (52.0 * k).round() as u8,
+                                        )
+                                    } else {
+                                        (1.0_f32, 0_i32, 0_u8)
+                                    };
+
+                                fonts.draw_word_pop(
+                                    canvas,
                                     face,
-                                    f32::from(sz),
-                                    prefix.trim_end(),
+                                    sz,
+                                    &w_text,
+                                    word_x,
+                                    sy,
+                                    scale,
+                                    y_lift,
+                                    sweep_frac,
+                                    97,
+                                    255,
+                                    glow_alpha,
                                 );
-                                if pos_ms >= word.end_ms {
-                                    px = after_w;
-                                } else if pos_ms > word.start_ms {
-                                    let span = word.end_ms.saturating_sub(word.start_ms).max(1) as f32;
-                                    let frac = ((pos_ms - word.start_ms) as f32 / span).clamp(0.0, 1.0);
-                                    let delta = after_w.saturating_sub(before_w) as f32;
-                                    px = before_w + (delta * frac).round() as u32;
-                                    break;
-                                } else {
-                                    px = before_w;
-                                    break;
-                                }
+                                word_x += w_px;
                             }
-                            px
-                        };
-                        fonts.draw_karaoke_sweep_line(
-                            canvas,
-                            face,
-                            sz,
-                            sub_text,
-                            x,
-                            sy,
-                            sweep_px,
-                            depth_alpha,
-                            255,
-                        );
+                        }
                     } else {
                         let col = Color::RGBA(255, 255, 255, depth_alpha);
                         fonts.draw_text(canvas, face, sz, sub_text, x, sy, col);
@@ -3004,20 +3242,25 @@ impl<'a> AppState<'a> {
         canvas.set_draw_color(th.border_subtle);
         let _ = canvas.fill_rect(Rect::new(mx + 198, my + 12, 1, (mh - 24) as u32));
 
+        let s = i18n::strings(self.language);
         fonts.draw_text(
             canvas,
             FontFace::InterBold,
             22,
-            "Settings",
+            s.settings_title,
             mx + 24,
             my + 26,
             th.text_primary,
         );
+        let tab_hint = match self.language {
+            Language::En => "L1 / R1 SWITCH TAB",
+            Language::Vi => "L1 / R1 ĐỔI MỤC",
+        };
         fonts.draw_text(
             canvas,
             FontFace::JetBrainsMono,
             10,
-            "L1 / R1 SWITCH TAB",
+            tab_hint,
             mx + 24,
             my + 58,
             th.text_dim,
@@ -3036,7 +3279,7 @@ impl<'a> AppState<'a> {
                 canvas,
                 FontFace::InterSemiBold,
                 14,
-                st_tab.label(),
+                st_tab.label_with(self.language),
                 mx + 28,
                 ty,
                 38,
@@ -3051,7 +3294,7 @@ impl<'a> AppState<'a> {
             canvas,
             FontFace::InterBold,
             22,
-            cur_tab.label(),
+            cur_tab.label_with(self.language),
             rx,
             my + 26,
             th.text_primary,
@@ -3197,26 +3440,56 @@ impl<'a> AppState<'a> {
                     None,
                 ),
             ],
-            SettingsTab::Appearance => vec![
-                (
-                    "Color Theme",
-                    "Violet, Dark AMOLED, Frutiger Aero, Aurora, Retro",
-                    self.theme.label().to_string(),
-                    None,
-                ),
-                (
-                    "Fullscreen Lyrics Blur",
-                    "Gaussian blur depth behind synced lyrics",
-                    self.lyrics_blur.label().to_string(),
-                    None,
-                ),
-                (
-                    "Rescan Music Library",
-                    "Scan SD card / music folder for new songs & lyrics",
-                    format!("{} tracks", self.tracks.len()),
-                    None,
-                ),
-            ],
+            SettingsTab::Appearance => {
+                let unit = match self.language {
+                    Language::En => "tracks",
+                    Language::Vi => "bài",
+                };
+                let (theme_desc, blur_desc, rescan_desc) = match self.language {
+                    Language::En => (
+                        "Violet, Dark AMOLED, Frutiger Aero, Aurora, Retro",
+                        "Gaussian blur depth behind synced lyrics",
+                        "Scan SD card / music folder for new songs & lyrics",
+                    ),
+                    Language::Vi => (
+                        "Violet, Dark AMOLED, Frutiger Aero, Aurora, Retro",
+                        "Độ mờ hậu cảnh khi xem lời bài hát",
+                        "Quét thẻ nhớ / thư mục nhạc tìm bài hát & lời mới",
+                    ),
+                };
+                vec![
+                    (
+                        s.theme_label,
+                        theme_desc,
+                        self.theme.label().to_string(),
+                        None,
+                    ),
+                    (
+                        s.backdrop_label,
+                        s.backdrop_desc,
+                        self.backdrop_style.label(self.language).to_string(),
+                        None,
+                    ),
+                    (
+                        s.blur_label,
+                        blur_desc,
+                        self.lyrics_blur.label().to_string(),
+                        None,
+                    ),
+                    (
+                        s.language_label,
+                        s.language_desc,
+                        self.language.label().to_string(),
+                        None,
+                    ),
+                    (
+                        s.rescan_label,
+                        rescan_desc,
+                        format!("{} {unit}", self.tracks.len()),
+                        None,
+                    ),
+                ]
+            }
             SettingsTab::Lyrics => vec![
                 (
                     "Lyrics Timing Offset",
@@ -3541,17 +3814,32 @@ impl<'a> AppState<'a> {
         let mh = 396;
         fill_rounded_rect_aa(canvas, mx, my, mw, mh, 16, th.bg_elevated);
         draw_rounded_border(canvas, mx, my, mw, mh, 16, th.border_subtle);
-        fonts.draw_text(canvas, FontFace::InterBold, 20, "Track & Theme Options", mx + 28, my + 22, th.text_primary);
+        let s = i18n::strings(self.language);
+        let (ctx_title, add_fav, rm_fav, cyc_rep) = match self.language {
+            Language::En => (
+                "Track & Theme Options",
+                "Add to Favorites",
+                "Remove from Favorites",
+                "Cycle Repeat",
+            ),
+            Language::Vi => (
+                "Tùy chọn bài hát & Giao diện",
+                "Thêm vào Yêu thích",
+                "Xóa khỏi Yêu thích",
+                "Chế độ lặp",
+            ),
+        };
+        fonts.draw_text(canvas, FontFace::InterBold, 20, ctx_title, mx + 28, my + 22, th.text_primary);
 
         let is_fav = self.current_track().is_some_and(|t| t.is_favorite);
         let items = [
-            if is_fav { "Remove from Favorites" } else { "Add to Favorites" },
-            "Jump to Album",
-            "Jump to Artist",
-            &format!("Cycle Repeat ({})", self.daemon.repeat_mode.label()),
-            "Rescan Music Library",
-            &format!("Theme: {}  ◀ ▶", self.theme.label()),
-            &format!("Lyrics Blur: {}  ◀ ▶", self.lyrics_blur.label()),
+            if is_fav { rm_fav } else { add_fav },
+            s.jump_to_album,
+            s.jump_to_artist,
+            &format!("{cyc_rep} ({})", self.daemon.repeat_mode.label()),
+            s.rescan_label,
+            &format!("{}: {}  ◀ ▶", s.theme_label, self.theme.label()),
+            &format!("{}: {}  ◀ ▶", s.blur_label, self.lyrics_blur.label()),
         ];
 
         for (i, item) in items.iter().enumerate() {
@@ -3684,14 +3972,11 @@ impl<'a> AppState<'a> {
         let alpha: u8 = if idle > 3.0 { 48 } else { 132 };
         let col = Color::RGBA(th.text_primary.r, th.text_primary.g, th.text_primary.b, alpha);
 
+        let s = i18n::strings(self.language);
         let hints = match (&self.overlay, self.screen) {
-            (OverlayModal::None, Screen::Library) => {
-                "[←] Sidebar   [A/Z] Select   [L1/R1 Q/E] Tab   [SELECT] Sort/Search   [F1] EQ   [START] Background"
-            }
-            (OverlayModal::None, Screen::NowPlaying) => {
-                "[A/Z] Play/Pause   [Y/V] Switch View   [L/R] Seek   [X/C] Menu   [F1] EQ   [F2] Clean DAC"
-            }
-            _ => "[D-Pad] Navigate/Adjust   [A/Z] Confirm   [B/X] Close",
+            (OverlayModal::None, Screen::Library) => s.hint_library,
+            (OverlayModal::None, Screen::NowPlaying) => s.hint_now_playing,
+            _ => s.hint_modal,
         };
         fonts.draw_text(canvas, FontFace::InterRegular, 12, hints, 28, WIN_H - 26, col);
     }

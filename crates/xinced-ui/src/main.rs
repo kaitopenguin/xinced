@@ -1,6 +1,7 @@
 mod assets;
 #[cfg(windows)]
 mod emulator_panel;
+mod i18n;
 mod input;
 mod ipc_client;
 mod lyrics;

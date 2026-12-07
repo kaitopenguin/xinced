@@ -1,6 +1,6 @@
 use crate::theme::{
     apply_sdf_rounded_corners, build_ambient_glow_rgba, build_backdrop_rgba, build_cover_blur_rgba,
-    LyricsBlurLevel, Palette3, ThemeId,
+    build_orbital_blur_64_rgba, LyricsBlurLevel, Palette3, ThemeId,
 };
 use image::RgbaImage;
 use lofty::picture::PictureType;
@@ -74,6 +74,8 @@ pub struct CoverArtBundle<'a> {
     pub glow: Texture<'a>,
     pub backdrop: Texture<'a>,
     pub backdrop_full: Texture<'a>,
+    pub orbital_64: Texture<'a>,
+    pub avg_luminance: f32,
     pub palette: Palette3,
     pub raw_cover: Option<RgbaImage>,
 }
@@ -87,6 +89,9 @@ impl<'a> CoverArtBundle<'a> {
         let bd_rgba = build_backdrop_rgba(palette, theme, 256, 192);
         let backdrop = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
         let backdrop_full = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
+        let orb_rgba = build_backdrop_rgba(palette, theme, 64, 64);
+        let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
+        let orbital_64 = rgba_to_texture(&orb_rgba, 64, 64, true, creator)?;
         let gl_rgba = build_ambient_glow_rgba(palette, 256);
         let glow = rgba_to_texture(&gl_rgba, 256, 256, true, creator)?;
 
@@ -97,6 +102,8 @@ impl<'a> CoverArtBundle<'a> {
             glow,
             backdrop,
             backdrop_full,
+            orbital_64,
+            avg_luminance: 0.18,
             palette,
             raw_cover: None,
         })
@@ -114,44 +121,52 @@ impl<'a> CoverArtBundle<'a> {
             .as_ref()
             .map_or_else(Palette3::default, Palette3::from_rgba);
 
-        let (art_340, art_36, backdrop, backdrop_full) = if let Some(img) = &img_opt {
-            let mut r340 = image::imageops::resize(
-                img,
-                340,
-                340,
-                image::imageops::FilterType::CatmullRom,
-            );
-            let mut b340 = r340.as_mut().to_vec();
-            apply_sdf_rounded_corners(&mut b340, 340, 340, 14.0);
-            let t340 = rgba_to_texture(&b340, 340, 340, false, creator)?;
+        let (art_340, art_36, backdrop, backdrop_full, orbital_64, avg_luminance) =
+            if let Some(img) = &img_opt {
+                let mut r340 = image::imageops::resize(
+                    img,
+                    340,
+                    340,
+                    image::imageops::FilterType::CatmullRom,
+                );
+                let mut b340 = r340.as_mut().to_vec();
+                apply_sdf_rounded_corners(&mut b340, 340, 340, 14.0);
+                let t340 = rgba_to_texture(&b340, 340, 340, false, creator)?;
 
-            let mut r36 =
-                image::imageops::resize(img, 36, 36, image::imageops::FilterType::Triangle);
-            let mut b36 = r36.as_mut().to_vec();
-            apply_sdf_rounded_corners(&mut b36, 36, 36, 6.0);
-            let t36 = rgba_to_texture(&b36, 36, 36, false, creator)?;
+                let mut r36 =
+                    image::imageops::resize(img, 36, 36, image::imageops::FilterType::Triangle);
+                let mut b36 = r36.as_mut().to_vec();
+                apply_sdf_rounded_corners(&mut b36, 36, 36, 6.0);
+                let t36 = rgba_to_texture(&b36, 36, 36, false, creator)?;
 
-            let bd_rgba = build_cover_blur_rgba(img, palette, theme, 256, 192, 20.0, 0.42);
-            let bd = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
+                let bd_rgba = build_cover_blur_rgba(img, palette, theme, 256, 192, 20.0, 0.42);
+                let bd = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
 
-            let bd_full_rgba = build_cover_blur_rgba(
-                img,
-                palette,
-                theme,
-                256,
-                192,
-                blur_level.sigma() * 1.35,
-                blur_level.brightness(),
-            );
-            let bd_full = rgba_to_texture(&bd_full_rgba, 256, 192, true, creator)?;
+                let bd_full_rgba = build_cover_blur_rgba(
+                    img,
+                    palette,
+                    theme,
+                    256,
+                    192,
+                    blur_level.sigma() * 1.35,
+                    blur_level.brightness(),
+                );
+                let bd_full = rgba_to_texture(&bd_full_rgba, 256, 192, true, creator)?;
 
-            (Some(t340), Some(t36), bd, bd_full)
-        } else {
-            let bd_rgba = build_backdrop_rgba(palette, theme, 256, 192);
-            let bd = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
-            let bd_full = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
-            (None, None, bd, bd_full)
-        };
+                let (orb_rgba, avg_lum) = build_orbital_blur_64_rgba(img, palette);
+                let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
+                let orb_tex = rgba_to_texture(&orb_rgba, 64, 64, true, creator)?;
+
+                (Some(t340), Some(t36), bd, bd_full, orb_tex, avg_lum)
+            } else {
+                let bd_rgba = build_backdrop_rgba(palette, theme, 256, 192);
+                let bd = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
+                let bd_full = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
+                let orb_rgba = build_backdrop_rgba(palette, theme, 64, 64);
+                let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
+                let orb_tex = rgba_to_texture(&orb_rgba, 64, 64, true, creator)?;
+                (None, None, bd, bd_full, orb_tex, 0.18)
+            };
 
         let gl_rgba = build_ambient_glow_rgba(palette, 256);
         let glow = rgba_to_texture(&gl_rgba, 256, 256, true, creator)?;
@@ -163,6 +178,8 @@ impl<'a> CoverArtBundle<'a> {
             glow,
             backdrop,
             backdrop_full,
+            orbital_64,
+            avg_luminance,
             palette,
             raw_cover: img_opt,
         })

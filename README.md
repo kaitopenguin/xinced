@@ -37,9 +37,9 @@
   - Automatically switches `/sys/devices/platform/soc/usbc0/usb_host` for USB-C DACs (including **Conexant CX31993**) and restores charging mode on exit.
   - Hot-plug detection for both USB-C DACs (`/proc/asound/cards`) and 3.5mm headphones (`/sys/class/switch`, `extcon`), automatically routing Allwinner A133P ALSA mixer paths (`External Speaker Switch`, `LINEOUT Switch`, `Headphone`).
   - **Clean DAC / Bit-Perfect Mode:** Unity-gain playback with EQ/ReplayGain/limiter bypass, zero-fill ring buffer flush on stop/seek, and `F2` quick ALSA stream reset.
-- **Synced Lyrics Engine:** Supports word-synced `.ttml`, enhanced `.elrc`, and `.lrc` (including `Lyrics/` subfolders, UTF-8/UTF-16 encodings, embedded tags, noise/prefix sanitization, and live timing offset `-1000..+1000 ms`).
+- **Synced Lyrics & Spicy Backdrop:** Supports word-synced `.ttml`, enhanced `.elrc`, and `.lrc` with `1.04×` word-sweep pop, `64×64` dual-layer orbital blurred cover-art motion + Adaptive Luminance Scrim (`Spicy Blurred Motion`, `Static Ambient Tint`, `Solid Theme Color`), and live timing offset `-1000..+1000 ms`.
 - **Thermal & Battery Friendly:** Eco/Cool 30fps frame pacing, automatic CPU governor scaling, and Linux display backlight blanking (`Auto Screen Off` / `Screen Off Now`) while keeping audio alive.
-- **Liner-Inspired UI:** 5 color themes (`Violet`, `Dark AMOLED`, `Frutiger Aero`, `Aurora`, `Retro`), blurred cover-art backdrops, 5-band 64-bit IIR EQ, and a 2-column Settings modal with live raw button diagnostics.
+- **Bilingual UI & Liner-Inspired Design:** Instant zero-allocation **English / Tiếng Việt** language switching (persisted to `settings.toml`), 5 color themes (`Violet`, `Dark AMOLED`, `Frutiger Aero`, `Aurora`, `Retro`), 10-band 64-bit AutoEQ/DSP, and a 2-column Settings modal with live raw button diagnostics.
 
 ---
 

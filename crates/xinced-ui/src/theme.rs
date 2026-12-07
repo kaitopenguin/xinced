@@ -507,6 +507,89 @@ pub fn build_cover_blur_rgba(
     out
 }
 
+/// 3-pass separable StackBlur/box blur on a 64x64 RGBA buffer (zero per-frame CPU cost).
+#[must_use]
+pub fn build_orbital_blur_64_rgba(img: &RgbaImage, p: Palette3) -> (Vec<u8>, f32) {
+    const SZ: usize = 64;
+    let small = image::imageops::resize(img, SZ as u32, SZ as u32, image::imageops::FilterType::Triangle);
+    let mut cur = vec![[0.0_f32; 3]; SZ * SZ];
+    let mut lum_sum = 0.0_f32;
+
+    for y in 0..SZ {
+        for x in 0..SZ {
+            let px = small.get_pixel(x as u32, y as u32);
+            let r = f32::from(px[0]);
+            let g = f32::from(px[1]);
+            let b = f32::from(px[2]);
+            lum_sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            if let Some(slot) = cur.get_mut(y * SZ + x) {
+                *slot = [r, g, b];
+            }
+        }
+    }
+    let avg_lum = (lum_sum / (SZ * SZ) as f32).clamp(0.0, 1.0);
+
+    // 3-pass separable blur (radius 7)
+    let mut tmp = vec![[0.0_f32; 3]; SZ * SZ];
+    let rad: isize = 7;
+    let win = (rad * 2 + 1) as f32;
+
+    for _ in 0..3 {
+        // Horizontal pass
+        for y in 0..SZ {
+            for x in 0..SZ {
+                let mut acc = [0.0_f32; 3];
+                for dx in -rad..=rad {
+                    let sx = (x as isize + dx).clamp(0, (SZ - 1) as isize) as usize;
+                    let c = cur.get(y * SZ + sx).copied().unwrap_or([0.0; 3]);
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+                if let Some(slot) = tmp.get_mut(y * SZ + x) {
+                    *slot = [acc[0] / win, acc[1] / win, acc[2] / win];
+                }
+            }
+        }
+        // Vertical pass
+        for y in 0..SZ {
+            for x in 0..SZ {
+                let mut acc = [0.0_f32; 3];
+                for dy in -rad..=rad {
+                    let sy = (y as isize + dy).clamp(0, (SZ - 1) as isize) as usize;
+                    let c = tmp.get(sy * SZ + x).copied().unwrap_or([0.0; 3]);
+                    acc[0] += c[0];
+                    acc[1] += c[1];
+                    acc[2] += c[2];
+                }
+                if let Some(slot) = cur.get_mut(y * SZ + x) {
+                    *slot = [acc[0] / win, acc[1] / win, acc[2] / win];
+                }
+            }
+        }
+    }
+
+    let mut out = vec![0_u8; SZ * SZ * 4];
+    for y in 0..SZ {
+        for x in 0..SZ {
+            let c = cur.get(y * SZ + x).copied().unwrap_or([0.0; 3]);
+            // Rich color-mesh blend with vibrant palette anchor + Bayer dither
+            let d = bayer_dither(x as u32, y as u32);
+            let r = (c[0] * 0.82 + p.deep_vibrant[0] * 0.18 + d).clamp(0.0, 255.0) as u8;
+            let g = (c[1] * 0.82 + p.deep_vibrant[1] * 0.18 + d).clamp(0.0, 255.0) as u8;
+            let b = (c[2] * 0.82 + p.deep_vibrant[2] * 0.18 + d).clamp(0.0, 255.0) as u8;
+            let idx = (y * SZ + x) * 4;
+            if let Some(slice) = out.get_mut(idx..idx + 4) {
+                slice[0] = r;
+                slice[1] = g;
+                slice[2] = b;
+                slice[3] = 255;
+            }
+        }
+    }
+    (out, avg_lum)
+}
+
 /// Anti-aliased rounded rectangle with zero overlapping seams and smooth SDF corner coverage.
 pub fn fill_rounded_rect_aa(
     canvas: &mut Canvas<Window>,

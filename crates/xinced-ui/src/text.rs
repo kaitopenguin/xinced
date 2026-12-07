@@ -178,6 +178,134 @@ impl<'a> FontEngine<'a> {
         0
     }
 
+    /// Draws a cached text line with scaling and vertical lift, preserving Vietnamese diacritics.
+    pub fn draw_text_scaled(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        face: FontFace,
+        size_px: u16,
+        text: &str,
+        x: i32,
+        y: i32,
+        scale: f32,
+        y_lift: i32,
+        color: sdl2::pixels::Color,
+    ) -> u32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let key = TextCacheKey {
+            face,
+            size_px,
+            text: text.to_string(),
+        };
+
+        if !self.cache.contains_key(&key) {
+            if self.lru_order.len() >= self.max_entries {
+                if let Some(oldest) = self.lru_order.first().cloned() {
+                    self.lru_order.remove(0);
+                    self.cache.remove(&oldest);
+                }
+            }
+            if let Ok(ct) = self.rasterize_line(face, f32::from(size_px), text) {
+                self.lru_order.push(key.clone());
+                self.cache.insert(key.clone(), ct);
+            }
+        }
+
+        if let Some(ct) = self.cache.get_mut(&key) {
+            let sw = ((ct.width as f32) * scale).round().max(1.0) as u32;
+            let sh = ((ct.height as f32) * scale).round().max(1.0) as u32;
+            let dx = x - ((sw as i32 - ct.width as i32) / 2);
+            let dy = y + y_lift - ((sh as i32 - ct.height as i32) / 2);
+            ct.texture.set_color_mod(color.r, color.g, color.b);
+            ct.texture.set_alpha_mod(color.a);
+            let _ = canvas.copy(&ct.texture, None, Some(Rect::new(dx, dy, sw, sh)));
+            return ct.width;
+        }
+        0
+    }
+
+    /// Spicy Lyrics Word Sweep + Pop: draws a single word with `1.04x` scale, `-2px` Y lift,
+    /// soft glow, and intra-word left-to-right clip-rect sweep (`sweep_frac` in 0.0..=1.0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_word_pop(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        face: FontFace,
+        size_px: u16,
+        word: &str,
+        x: i32,
+        y: i32,
+        scale: f32,
+        y_lift: i32,
+        sweep_frac: f32,
+        unsung_alpha: u8,
+        bright_alpha: u8,
+        glow_alpha: u8,
+    ) -> u32 {
+        if word.is_empty() {
+            return 0;
+        }
+        let key = TextCacheKey {
+            face,
+            size_px,
+            text: word.to_string(),
+        };
+
+        if !self.cache.contains_key(&key) {
+            if self.lru_order.len() >= self.max_entries {
+                if let Some(oldest) = self.lru_order.first().cloned() {
+                    self.lru_order.remove(0);
+                    self.cache.remove(&oldest);
+                }
+            }
+            if let Ok(ct) = self.rasterize_line(face, f32::from(size_px), word) {
+                self.lru_order.push(key.clone());
+                self.cache.insert(key.clone(), ct);
+            }
+        }
+
+        if let Some(ct) = self.cache.get_mut(&key) {
+            let sw = ((ct.width as f32) * scale).round().max(1.0) as u32;
+            let sh = ((ct.height as f32) * scale).round().max(1.0) as u32;
+            let dx = x - ((sw as i32 - ct.width as i32) / 2);
+            let dy = y + y_lift - ((sh as i32 - ct.height as i32) / 2);
+
+            if glow_alpha > 0 {
+                let gw = ((ct.width as f32) * (scale + 0.03)).round().max(1.0) as u32;
+                let gh = ((ct.height as f32) * (scale + 0.03)).round().max(1.0) as u32;
+                let gx = x - ((gw as i32 - ct.width as i32) / 2);
+                let gy = y + y_lift - ((gh as i32 - ct.height as i32) / 2);
+                ct.texture.set_color_mod(255, 255, 255);
+                ct.texture.set_alpha_mod(glow_alpha);
+                let _ = canvas.copy(&ct.texture, None, Some(Rect::new(gx, gy, gw, gh)));
+            }
+
+            let frac = sweep_frac.clamp(0.0, 1.0);
+            if frac < 0.999 {
+                ct.texture.set_color_mod(255, 255, 255);
+                ct.texture.set_alpha_mod(unsung_alpha);
+                let _ = canvas.copy(&ct.texture, None, Some(Rect::new(dx, dy, sw, sh)));
+            }
+
+            if frac > 0.001 {
+                let src_w = ((ct.width as f32) * frac).round().max(1.0) as u32;
+                let dst_w = ((sw as f32) * frac).round().max(1.0) as u32;
+                ct.texture.set_color_mod(255, 255, 255);
+                ct.texture.set_alpha_mod(bright_alpha);
+                let _ = canvas.copy(
+                    &ct.texture,
+                    Some(Rect::new(0, 0, src_w, ct.height)),
+                    Some(Rect::new(dx, dy, dst_w, sh)),
+                );
+            }
+
+            return ct.width;
+        }
+        0
+    }
+
     /// Zero-allocation Clip-Rect Sweep: draws a line with dimmed base + bright white sweep
     /// up to `sweep_px` pixels from the left edge!
     pub fn draw_karaoke_sweep_line(
