@@ -400,9 +400,7 @@ const fn map_keycode(kc: Keycode) -> Option<ActionEvent> {
         Keycode::V => Some(ActionEvent::Y),
         Keycode::F1 => Some(ActionEvent::F1),
         Keycode::F2 => Some(ActionEvent::F2),
-        Keycode::F3 | Keycode::Mute | Keycode::AudioMute | Keycode::H => {
-            Some(ActionEvent::FnHoldToggle)
-        }
+        Keycode::F3 | Keycode::H => Some(ActionEvent::FnHoldToggle),
         Keycode::VolumeUp | Keycode::Plus | Keycode::Equals | Keycode::KpPlus => {
             Some(ActionEvent::VolUp)
         }
@@ -448,7 +446,6 @@ const fn map_joy_button(btn_idx: u8, mode: InputLayoutMode) -> Option<ActionEven
         (_, 10) => Some(ActionEvent::X),
         (_, 11) => Some(ActionEvent::F1),
         (_, 12) => Some(ActionEvent::F2),
-        (_, 13 | 14) => Some(ActionEvent::FnHoldToggle),
         _ => None,
     }
 }

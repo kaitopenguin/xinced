@@ -165,9 +165,9 @@ pub fn collect_bit_perfect_candidates(
             .unwrap_or("")
             .to_ascii_lowercase();
         let card_idx_pat = info.usb_card_idx.map(|i| format!("hw:{i}")).unwrap_or_default();
-        let prefixes = match mix_mode {
-            PlaybackMixMode::BitPerfectExclusive => ["hw:", "plughw:", ""],
-            PlaybackMixMode::SharedGameMix => ["plughw:", "default", ""],
+        let prefixes: &[&str] = match mix_mode {
+            PlaybackMixMode::BitPerfectExclusive => &["hw:", "plughw:", "sysdefault:", "front:", ""],
+            PlaybackMixMode::SharedGameMix => &["plughw:", "sysdefault:", "default", ""],
         };
         for pref in prefixes {
             for dev in &dev_list {
@@ -233,12 +233,10 @@ pub fn collect_bit_perfect_candidates(
 
     let mut out = Vec::new();
     for (dev, is_usb, is_hw) in ordered_devices {
-        let Ok(default_cfg) = dev.default_output_config() else {
-            continue;
+        let (def_sr, def_fmt, def_ch) = match dev.default_output_config() {
+            Ok(c) => (c.sample_rate().0, c.sample_format(), c.channels().clamp(1, 2)),
+            Err(_) => (48_000, SampleFormat::I16, 2),
         };
-        let def_sr = default_cfg.sample_rate().0;
-        let def_fmt = default_cfg.sample_format();
-        let def_ch = default_cfg.channels().clamp(1, 2);
 
         let mut sr_candidates: Vec<u32> = Vec::new();
         if desired_sr >= 44_100 {
@@ -305,11 +303,7 @@ pub fn collect_bit_perfect_candidates(
         }
 
         #[cfg(target_os = "linux")]
-        let buf_candidates = if mix_mode == PlaybackMixMode::SharedGameMix || !is_hw {
-            vec![BufferSize::Default, BufferSize::Fixed(2048)]
-        } else {
-            vec![BufferSize::Fixed(2048), BufferSize::Default]
-        };
+        let buf_candidates = vec![BufferSize::Default, BufferSize::Fixed(2048)];
         #[cfg(not(target_os = "linux"))]
         let buf_candidates = vec![BufferSize::Default];
 

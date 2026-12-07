@@ -542,13 +542,17 @@ pub fn route_allwinner_audio(onboard_card_idx: u32, headphones_plugged: bool) {
         if headphones_plugged {
             run(&["-q", "-c", &card_s, "cset", "name='External Speaker Switch' 0"]);
             run(&["-q", "-c", &card_s, "cset", "name='Headphone Switch' 1"]);
+            run(&["-q", "-c", &card_s, "cset", "name='HPOUT Switch' 1"]);
             for ctl in ["External Speaker", "Speaker", "SPK", "SPK Switch"] {
                 run(&["-q", "-c", &card_s, "sset", ctl, "mute"]);
                 run(&["-q", "-c", &card_s, "sset", ctl, "off"]);
             }
-            for ctl in ["Headphone", "Headphone Switch", "HPOUT"] {
+            for ctl in ["Headphone", "Headphone Switch", "HPOUT", "HPOUT Switch"] {
                 run(&["-q", "-c", &card_s, "sset", ctl, "unmute"]);
                 run(&["-q", "-c", &card_s, "sset", ctl, "on"]);
+            }
+            for ctl in ["Headphone", "Headphone volume", "Headphone Volume", "HPOUT", "HPOUT volume"] {
+                run(&["-q", "-c", &card_s, "sset", ctl, "100%"]);
             }
             run(&["-q", "-c", &card_s, "sset", "Speaker Function", "headphone"]);
         } else {
@@ -579,17 +583,19 @@ pub fn route_allwinner_audio(onboard_card_idx: u32, headphones_plugged: bool) {
     }
 }
 
-/// Hardware UAC2 / Allwinner ALSA mixer volume control (`amixer -M`).
-pub fn sync_hw_dac_volume(card_idx: u32, vol_0_1: f32) -> bool {
+/// Unmute and set ALSA hardware mixer to 100% (0 dB) so software 64-bit volume works cleanly.
+/// Returns `false` so `xincedd` always uses precision 64-bit software volume + TPDF dither
+/// instead of `-M` logarithmic hardware attenuation that can silence UAC2/3.5mm outputs.
+pub fn sync_hw_dac_volume(card_idx: u32, _vol_0_1: f32) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::process::Command;
-        let pct = (vol_0_1.clamp(0.0, 1.0) * 100.0).round() as u32;
         let card_s = card_idx.to_string();
-        let mut any_ok = false;
         for ctl in [
             "PCM",
             "Headphone",
+            "Headphone volume",
+            "Headphone Volume",
             "Speaker",
             "DAC volume",
             "DAC Volume",
@@ -598,33 +604,17 @@ pub fn sync_hw_dac_volume(card_idx: u32, vol_0_1: f32) -> bool {
             "Line Out",
             "DAC",
             "Master",
-            "Soft Volume",
         ] {
-            if let Ok(st) = Command::new("amixer")
-                .args([
-                    "-q",
-                    "-M",
-                    "-c",
-                    &card_s,
-                    "sset",
-                    ctl,
-                    &format!("{pct}%"),
-                    "unmute",
-                ])
-                .status()
-            {
-                if st.success() {
-                    any_ok = true;
-                }
-            }
+            let _ = Command::new("amixer")
+                .args(["-q", "-c", &card_s, "sset", ctl, "100%", "unmute"])
+                .status();
         }
-        any_ok
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (card_idx, vol_0_1);
-        false
+        let _ = (card_idx, _vol_0_1);
     }
+    false
 }
 
 #[must_use]
