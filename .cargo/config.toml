@@ -1,0 +1,12 @@
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+CFLAGS = "-std=gnu17"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-ladvapi32"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+    "-C", "target-cpu=cortex-a53",
+    "-C", "target-feature=+neon,+crc,+crypto",
+]

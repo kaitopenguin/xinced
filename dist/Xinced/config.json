@@ -1,0 +1,7 @@
+{
+  "label": "Xinced",
+  "icon": "icon.png",
+  "themecolor": "8C7AF5",
+  "launch": "launch.sh",
+  "description": "Console-grade Lossless Music Player & Background Audio Daemon"
+}

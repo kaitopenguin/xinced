@@ -1,0 +1,9 @@
+/target/
+/Xinced_Windows_Test/
+/dist/Xinced/xincedd
+/dist/Xinced/xinced-ui
+*.bin
+*.zip
+resume.json
+music/
+**/*.log

@@ -1,0 +1,3789 @@
+use crate::assets::{CoverArtBundle, IconSet};
+use crate::input::{ActionEvent, InputLayoutMode};
+use crate::ipc_client::IpcClient;
+use crate::lyrics::{load_lyrics_for_track_meta, LyricLine, LyricWord, ParsedLyrics};
+use crate::text::{FontEngine, FontFace};
+use crate::theme::{
+    draw_rounded_border, fill_rounded_rect_aa, LyricsBlurLevel, Spring, ThemeColors, ThemeId,
+    ACCENT_AMBER,
+};
+use sdl2::pixels::Color;
+use sdl2::rect::Rect;
+use sdl2::render::{BlendMode, Canvas};
+use sdl2::video::Window;
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::PI;
+use std::time::Instant;
+use xinced_proto::{
+    ClientRequest, DaemonResponse, DaemonState, EqPreset, RepeatMode, TrackMeta,
+};
+
+pub const WIN_W: i32 = 1024;
+pub const WIN_H: i32 = 768;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Library,
+    NowPlaying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NowPlayingMode {
+    SplitView,
+    FullscreenLyrics,
+    Cassette,
+}
+
+impl NowPlayingMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SplitView => Self::FullscreenLyrics,
+            Self::FullscreenLyrics => Self::Cassette,
+            Self::Cassette => Self::SplitView,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryTab {
+    Folders,
+    Albums,
+    Artists,
+    Songs,
+    SmartLists,
+}
+
+impl LibraryTab {
+    pub const ALL: [Self; 5] = [
+        Self::Folders,
+        Self::Albums,
+        Self::Artists,
+        Self::Songs,
+        Self::SmartLists,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Folders => "Folders",
+            Self::Albums => "Albums",
+            Self::Artists => "Artists",
+            Self::Songs => "Songs",
+            Self::SmartLists => "Smart Lists",
+        }
+    }
+
+    #[must_use]
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::Folders => "folder",
+            Self::Albums => "album",
+            Self::Artists => "artist",
+            Self::Songs => "music_note",
+            Self::SmartLists => "playlist",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Alpha,
+    Year,
+    Artist,
+    HiResFirst,
+    PlayCount,
+    RecentlyAdded,
+}
+
+impl SortOrder {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Alpha => Self::Artist,
+            Self::Artist => Self::HiResFirst,
+            Self::HiResFirst => Self::PlayCount,
+            Self::PlayCount => Self::RecentlyAdded,
+            Self::RecentlyAdded => Self::Year,
+            Self::Year => Self::Alpha,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Alpha => "A–Z",
+            Self::Year => "Year",
+            Self::Artist => "Artist",
+            Self::HiResFirst => "Hi-Res First",
+            Self::PlayCount => "Most Played",
+            Self::RecentlyAdded => "Recently Added",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    AudioDac,
+    Appearance,
+    Lyrics,
+    PowerCool,
+    Controls,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::AudioDac,
+        Self::Appearance,
+        Self::Lyrics,
+        Self::PowerCool,
+        Self::Controls,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AudioDac => "Audio & DAC",
+            Self::Appearance => "Appearance",
+            Self::Lyrics => "Lyrics Sync",
+            Self::PowerCool => "Power & Cool",
+            Self::Controls => "Input & Remap",
+        }
+    }
+
+    #[must_use]
+    pub const fn row_count(self) -> usize {
+        match self {
+            Self::AudioDac => 5,
+            Self::Appearance => 3,
+            Self::Lyrics => 2,
+            Self::PowerCool => 4,
+            Self::Controls => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayModal {
+    None,
+    EqDsp { row: usize },
+    Theme { row: usize },
+    Settings { tab: usize, row: usize },
+    ContextMenu { row: usize },
+    SortSearch {
+        mode_search: bool,
+        kbd_row: usize,
+        kbd_col: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ListRow {
+    Group {
+        title: String,
+        subtitle: String,
+        track_ids: Vec<u32>,
+    },
+    Track(u32),
+}
+
+const KBD_ROWS: [&str; 4] = ["ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ0123", "456789 _<-"];
+
+pub struct AppState<'a> {
+    pub screen: Screen,
+    pub np_mode: NowPlayingMode,
+    pub prev_np_mode: NowPlayingMode,
+    pub mode_fade: f32,
+    pub lib_tab: LibraryTab,
+    pub sort_order: SortOrder,
+    pub search_query: String,
+    pub group_filter: Option<String>,
+    pub group_tracks: Vec<u32>,
+    pub selected_idx: usize,
+    pub sidebar_focused: bool,
+    pub sidebar_idx: usize,
+    pub list_scroll: Spring,
+    pub lyric_scroll: Spring,
+    pub overlay: OverlayModal,
+    pub hold_locked: bool,
+    pub screen_off: bool,
+    pub seeking_active: bool,
+    pub seek_hide_at: Instant,
+    pub last_input_at: Instant,
+    pub tracks: Vec<TrackMeta>,
+    pub rows: Vec<ListRow>,
+    pub daemon: DaemonState,
+    pub last_pos_sync_at: Instant,
+    last_smooth_pos_ms: u64,
+    last_smooth_track_id: Option<u32>,
+    pub input_layout: InputLayoutMode,
+    pub input_diag: String,
+    pub lyrics: ParsedLyrics,
+    pub loaded_lyrics_track: u32,
+    wrapped_lyrics: Vec<Vec<WrappedSubLine>>,
+    wrapped_cache_key: Option<(u32, NowPlayingMode)>,
+    pub cover: CoverArtBundle<'a>,
+    pub theme: ThemeId,
+    pub lyrics_blur: LyricsBlurLevel,
+    pub lyrics_offset_ms: i64,
+    pub eco_mode: bool,
+    pub auto_screen_off_secs: u16,
+    backdrop_dirty: bool,
+    hud_blur_rect: Rect,
+    hud_theme_rect: Rect,
+    pub cassette_angle: f64,
+    pub status_toast: Option<(String, Instant)>,
+}
+
+impl<'a> AppState<'a> {
+    pub fn new(cover: CoverArtBundle<'a>) -> Self {
+        let now = Instant::now();
+        Self {
+            screen: Screen::Library,
+            np_mode: NowPlayingMode::SplitView,
+            prev_np_mode: NowPlayingMode::SplitView,
+            mode_fade: 1.0,
+            lib_tab: LibraryTab::Songs,
+            sort_order: SortOrder::Alpha,
+            search_query: String::new(),
+            group_filter: None,
+            group_tracks: Vec::new(),
+            selected_idx: 0,
+            sidebar_focused: false,
+            sidebar_idx: 3,
+            list_scroll: Spring::new(0.0),
+            lyric_scroll: Spring::new(0.0),
+            overlay: OverlayModal::None,
+            hold_locked: false,
+            screen_off: false,
+            seeking_active: false,
+            seek_hide_at: now,
+            last_input_at: now,
+            tracks: Vec::new(),
+            rows: Vec::new(),
+            daemon: DaemonState::default(),
+            last_pos_sync_at: now,
+            last_smooth_pos_ms: 0,
+            last_smooth_track_id: None,
+            input_layout: InputLayoutMode::TrimUiBrickPro,
+            input_diag: String::from("Press any button to inspect raw code"),
+            lyrics: ParsedLyrics::default(),
+            loaded_lyrics_track: 0,
+            wrapped_lyrics: Vec::new(),
+            wrapped_cache_key: None,
+            cover,
+            theme: ThemeId::Violet,
+            lyrics_blur: LyricsBlurLevel::Deep,
+            lyrics_offset_ms: 0,
+            eco_mode: true,
+            auto_screen_off_secs: 0,
+            backdrop_dirty: false,
+            hud_blur_rect: Rect::new(WIN_W - 506, 15, 118, 26),
+            hud_theme_rect: Rect::new(WIN_W - 380, 15, 170, 26),
+            cassette_angle: 0.0,
+            status_toast: None,
+        }
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn sync_daemon_state(&mut self, st: DaemonState) {
+        let track_changed = st.current_track_id != self.last_smooth_track_id;
+        let jumped = st.position_ms.abs_diff(self.last_smooth_pos_ms) > 250;
+        if track_changed || !st.is_playing || jumped {
+            self.last_smooth_track_id = st.current_track_id;
+            self.last_smooth_pos_ms = st.position_ms;
+        } else if st.position_ms > self.last_smooth_pos_ms {
+            self.last_smooth_pos_ms = st.position_ms;
+        }
+        self.daemon = st;
+        self.last_pos_sync_at = Instant::now();
+    }
+
+    /// Smooth interpolated playback position between IPC polls for butter-smooth lyrics sweep.
+    #[must_use]
+    pub fn smooth_pos_ms(&self) -> u64 {
+        if !self.daemon.is_playing {
+            return self.daemon.position_ms;
+        }
+        let extra = self.last_pos_sync_at.elapsed().as_millis() as u64;
+        let base = self.daemon.position_ms.max(self.last_smooth_pos_ms);
+        base.saturating_add(extra.min(250))
+            .min(self.daemon.duration_ms.max(base))
+    }
+
+    /// Smooth playback position adjusted by user's lyrics sync offset.
+    #[must_use]
+    pub fn lyrics_pos_ms(&self) -> u64 {
+        let base = self.smooth_pos_ms() as i64;
+        (base + self.lyrics_offset_ms).max(0) as u64
+    }
+
+    #[must_use]
+    pub fn current_track(&self) -> Option<&TrackMeta> {
+        let id = self.daemon.current_track_id?;
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        let q = fold_vietnamese(&self.search_query);
+
+        if let Some(_grp) = &self.group_filter {
+            let mut filtered: Vec<&TrackMeta> = self
+                .group_tracks
+                .iter()
+                .filter_map(|id| self.tracks.iter().find(|t| t.id == *id))
+                .filter(|t| matches_query(t, &q))
+                .collect();
+            filtered.sort_by_key(|t| (t.disc_number, t.track_number, t.title.clone()));
+            for t in filtered {
+                self.rows.push(ListRow::Track(t.id));
+            }
+            self.selected_idx = self.selected_idx.min(self.rows.len().saturating_sub(1));
+            return;
+        }
+
+        match self.lib_tab {
+            LibraryTab::Songs => {
+                let mut list: Vec<&TrackMeta> = self
+                    .tracks
+                    .iter()
+                    .filter(|t| matches_query(t, &q))
+                    .collect();
+                sort_tracks(&mut list, self.sort_order);
+                for t in list {
+                    self.rows.push(ListRow::Track(t.id));
+                }
+            }
+            LibraryTab::Albums => {
+                let mut map: BTreeMap<String, Vec<&TrackMeta>> = BTreeMap::new();
+                for t in &self.tracks {
+                    if matches_query(t, &q) {
+                        map.entry(t.album.clone()).or_default().push(t);
+                    }
+                }
+                for (album, mut list) in map {
+                    list.sort_by_key(|t| (t.disc_number, t.track_number));
+                    let artist = list
+                        .first()
+                        .map_or_else(String::new, |t| t.album_artist.clone());
+                    let year_str = list
+                        .first()
+                        .and_then(|t| t.year)
+                        .map_or_else(String::new, |y| format!(" · {y}"));
+                    let ids = list.iter().map(|t| t.id).collect::<Vec<_>>();
+                    self.rows.push(ListRow::Group {
+                        title: album,
+                        subtitle: format!("{artist}{year_str} · {} tracks", ids.len()),
+                        track_ids: ids,
+                    });
+                }
+            }
+            LibraryTab::Artists => {
+                let mut map: BTreeMap<String, Vec<&TrackMeta>> = BTreeMap::new();
+                for t in &self.tracks {
+                    if matches_query(t, &q) {
+                        for art in &t.artists {
+                            map.entry(art.clone()).or_default().push(t);
+                        }
+                    }
+                }
+                for (artist, list) in map {
+                    let albums: BTreeSet<&str> = list.iter().map(|t| t.album.as_str()).collect();
+                    let ids = list.iter().map(|t| t.id).collect::<Vec<_>>();
+                    self.rows.push(ListRow::Group {
+                        title: artist,
+                        subtitle: format!("{} albums · {} tracks", albums.len(), ids.len()),
+                        track_ids: ids,
+                    });
+                }
+            }
+            LibraryTab::Folders => {
+                let mut map: BTreeMap<String, Vec<&TrackMeta>> = BTreeMap::new();
+                for t in &self.tracks {
+                    if matches_query(t, &q) {
+                        let folder = folder_group_label(&t.path);
+                        map.entry(folder).or_default().push(t);
+                    }
+                }
+                for (folder, mut list) in map {
+                    list.sort_by_key(|t| (t.disc_number, t.track_number, t.title.clone()));
+                    let ids = list.iter().map(|t| t.id).collect::<Vec<_>>();
+                    self.rows.push(ListRow::Group {
+                        title: folder,
+                        subtitle: format!("{} tracks", ids.len()),
+                        track_ids: ids,
+                    });
+                }
+            }
+            LibraryTab::SmartLists => {
+                let favs: Vec<u32> = self
+                    .tracks
+                    .iter()
+                    .filter(|t| t.is_favorite)
+                    .map(|t| t.id)
+                    .collect();
+                self.rows.push(ListRow::Group {
+                    title: "Favorites".to_string(),
+                    subtitle: format!("{} tracks", favs.len()),
+                    track_ids: favs,
+                });
+
+                let mut most = self.tracks.clone();
+                most.sort_by(|a, b| b.play_count.cmp(&a.play_count));
+                let most_ids: Vec<u32> = most.iter().take(50).map(|t| t.id).collect();
+                self.rows.push(ListRow::Group {
+                    title: "Most Played".to_string(),
+                    subtitle: format!("{} tracks", most_ids.len()),
+                    track_ids: most_ids,
+                });
+
+                let mut recent_add = self.tracks.clone();
+                recent_add.sort_by(|a, b| b.added_ts.cmp(&a.added_ts));
+                let ra_ids: Vec<u32> = recent_add.iter().take(50).map(|t| t.id).collect();
+                self.rows.push(ListRow::Group {
+                    title: "Recently Added".to_string(),
+                    subtitle: format!("{} tracks", ra_ids.len()),
+                    track_ids: ra_ids,
+                });
+
+                let mut recent_play = self.tracks.clone();
+                recent_play.sort_by(|a, b| b.last_played_ts.cmp(&a.last_played_ts));
+                let rp_ids: Vec<u32> = recent_play
+                    .iter()
+                    .filter(|t| t.last_played_ts > 0)
+                    .take(50)
+                    .map(|t| t.id)
+                    .collect();
+                self.rows.push(ListRow::Group {
+                    title: "Recently Played".to_string(),
+                    subtitle: format!("{} tracks", rp_ids.len()),
+                    track_ids: rp_ids,
+                });
+            }
+        }
+        self.selected_idx = self.selected_idx.min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn handle_action(&mut self, act: ActionEvent, ipc: &mut IpcClient) -> bool {
+        self.last_input_at = Instant::now();
+
+        if act == ActionEvent::QuitCombo {
+            let _ = ipc.request(&ClientRequest::Shutdown);
+            return true;
+        }
+
+        if act == ActionEvent::FnHoldToggle {
+            self.hold_locked = !self.hold_locked;
+            self.set_toast(if self.hold_locked {
+                "HOLD Locked"
+            } else {
+                "HOLD Unlocked"
+            });
+            return false;
+        }
+
+        if self.hold_locked {
+            return false;
+        }
+
+        if self.screen_off {
+            self.screen_off = false;
+            return false;
+        }
+        if act == ActionEvent::F2 {
+            if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::RefreshDac) {
+                let name = st.active_dac_name.clone();
+                self.sync_daemon_state(st);
+                self.set_toast(format!("Clean DAC Reset: {name}"));
+            } else {
+                self.set_toast("Clean DAC Reset failed");
+            }
+            return false;
+        }
+
+        if act == ActionEvent::Start {
+            // Close UI cleanly, keep xincedd running in background!
+            return true;
+        }
+
+        // Overlay routing first
+        match self.overlay.clone() {
+            OverlayModal::EqDsp { row } => {
+                self.handle_eq_action(act, row, ipc);
+                return false;
+            }
+            OverlayModal::Theme { row } => {
+                self.handle_theme_action(act, row);
+                return false;
+            }
+            OverlayModal::Settings { tab, row } => {
+                self.handle_settings_action(act, tab, row, ipc);
+                return false;
+            }
+            OverlayModal::ContextMenu { row } => {
+                self.handle_context_action(act, row, ipc);
+                return false;
+            }
+            OverlayModal::SortSearch {
+                mode_search,
+                kbd_row,
+                kbd_col,
+            } => {
+                self.handle_sort_search_action(act, mode_search, kbd_row, kbd_col);
+                return false;
+            }
+            OverlayModal::None => {}
+        }
+
+        // Global shortcuts
+        match act {
+            ActionEvent::F1 => {
+                self.overlay = OverlayModal::EqDsp { row: 0 };
+                return false;
+            }
+            ActionEvent::X => {
+                self.overlay = OverlayModal::ContextMenu { row: 0 };
+                return false;
+            }
+            _ => {}
+        }
+
+        match self.screen {
+            Screen::Library => self.handle_library_action(act, ipc),
+            Screen::NowPlaying => self.handle_now_playing_action(act, ipc),
+        }
+        false
+    }
+
+    /// Direct mouse click support on the 1024x768 screen for effortless Windows testing.
+    pub fn handle_screen_click(&mut self, mx: i32, my: i32, ipc: &mut IpcClient) {
+        if !(0..WIN_W).contains(&mx) || !(0..WIN_H).contains(&my) {
+            return;
+        }
+        self.last_input_at = Instant::now();
+        if self.hold_locked {
+            return;
+        }
+        if self.screen_off {
+            self.screen_off = false;
+            return;
+        }
+        match self.overlay {
+            OverlayModal::EqDsp { .. } => {
+                let (ox, oy, ow, oh) = (172, 54, 680, 616);
+                if !(ox..ox + ow).contains(&mx) || !(oy..oy + oh).contains(&my) {
+                    self.overlay = OverlayModal::None;
+                    return;
+                }
+                if my >= oy + 86 {
+                    let clicked_row = ((my - (oy + 86)) / 41) as usize;
+                    if clicked_row < 12 {
+                        let act = if mx >= ox + ow / 2 {
+                            ActionEvent::Right
+                        } else {
+                            ActionEvent::Left
+                        };
+                        self.handle_eq_action(act, clicked_row, ipc);
+                    }
+                }
+                return;
+            }
+            OverlayModal::Theme { .. } => {
+                let (ox, oy, ow, oh) = (262, 130, 500, 440);
+                if !(ox..ox + ow).contains(&mx) || !(oy..oy + oh).contains(&my) {
+                    self.overlay = OverlayModal::None;
+                    return;
+                }
+                if my >= oy + 82 {
+                    let clicked_row = ((my - (oy + 82)) / 52) as usize;
+                    if clicked_row < 6 {
+                        if clicked_row < 5 {
+                            if let Some(&t) = ThemeId::ALL.get(clicked_row) {
+                                self.theme = t;
+                                self.backdrop_dirty = true;
+                                self.set_toast(format!("Theme: {}", self.theme.label()));
+                            }
+                        } else {
+                            self.lyrics_blur = self.lyrics_blur.next();
+                            self.backdrop_dirty = true;
+                            self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                        }
+                        self.overlay = OverlayModal::Theme { row: clicked_row };
+                    }
+                }
+                return;
+            }
+            OverlayModal::Settings { tab, row } => {
+                let (ox, oy, ow, oh) = (132, 92, 760, 560);
+                if !(ox..ox + ow).contains(&mx) || !(oy..oy + oh).contains(&my) {
+                    self.overlay = OverlayModal::None;
+                    return;
+                }
+                // Left category rail (190px wide)
+                if mx < ox + 198 && my >= oy + 96 {
+                    let clicked_tab = ((my - (oy + 96)) / 48) as usize;
+                    if clicked_tab < SettingsTab::ALL.len() {
+                        self.overlay = OverlayModal::Settings {
+                            tab: clicked_tab,
+                            row: 0,
+                        };
+                    }
+                    return;
+                }
+                // Right settings list
+                if mx >= ox + 210 && my >= oy + 148 {
+                    let clicked_row = ((my - (oy + 148)) / 56) as usize;
+                    let max_rows = SettingsTab::ALL[tab.min(SettingsTab::ALL.len() - 1)].row_count();
+                    if clicked_row < max_rows {
+                        let dir = if mx < ox + 460 { -1_i32 } else { 1_i32 };
+                        self.adjust_setting_row(tab, clicked_row, dir, ipc);
+                        self.overlay = OverlayModal::Settings {
+                            tab,
+                            row: clicked_row,
+                        };
+                    }
+                } else {
+                    self.overlay = OverlayModal::Settings { tab, row };
+                }
+                return;
+            }
+            OverlayModal::ContextMenu { .. } => {
+                let (ox, oy, ow, oh) = (292, 160, 440, 396);
+                if !(ox..ox + ow).contains(&mx) || !(oy..oy + oh).contains(&my) {
+                    self.overlay = OverlayModal::None;
+                    return;
+                }
+                if my >= oy + 66 {
+                    let clicked_row = ((my - (oy + 66)) / 44) as usize;
+                    if clicked_row < 7 {
+                        self.handle_context_action(ActionEvent::A, clicked_row, ipc);
+                    }
+                }
+                return;
+            }
+            OverlayModal::SortSearch { .. } => {
+                let (ox, oy, ow, oh) = (192, 150, 640, 430);
+                if !(ox..ox + ow).contains(&mx) || !(oy..oy + oh).contains(&my) {
+                    self.overlay = OverlayModal::None;
+                }
+                return;
+            }
+            OverlayModal::None => {}
+        }
+
+        match self.screen {
+            Screen::Library => {
+                // Clickable Theme pill in top-right header -> opens Theme modal
+                if (WIN_W - 228..WIN_W - 28).contains(&mx) && (32..72).contains(&my) {
+                    let cur_row = ThemeId::ALL
+                        .iter()
+                        .position(|&t| t == self.theme)
+                        .unwrap_or(0);
+                    self.overlay = OverlayModal::Theme { row: cur_row };
+                    return;
+                }
+                // Left rail tabs
+                if mx < 64 {
+                    for (i, tab) in LibraryTab::ALL.iter().enumerate() {
+                        let ty = 36 + i as i32 * 56;
+                        if (ty..ty + 44).contains(&my) {
+                            self.lib_tab = *tab;
+                            self.sidebar_idx = i;
+                            self.sidebar_focused = false;
+                            self.group_filter = None;
+                            self.selected_idx = 0;
+                            self.rebuild_rows();
+                            return;
+                        }
+                    }
+                    if (WIN_H - 232..WIN_H - 188).contains(&my) {
+                        self.sidebar_idx = 5;
+                        self.sidebar_focused = false;
+                        let cur_row = ThemeId::ALL
+                            .iter()
+                            .position(|&t| t == self.theme)
+                            .unwrap_or(0);
+                        self.overlay = OverlayModal::Theme { row: cur_row };
+                        return;
+                    }
+                    if (WIN_H - 186..WIN_H - 142).contains(&my) {
+                        self.sidebar_idx = 6;
+                        self.sidebar_focused = false;
+                        self.overlay = OverlayModal::Settings { tab: 0, row: 0 };
+                        return;
+                    }
+                    if (WIN_H - 140..WIN_H - 96).contains(&my) {
+                        self.sidebar_idx = 7;
+                        self.sidebar_focused = false;
+                        self.overlay = OverlayModal::EqDsp { row: 0 };
+                        return;
+                    }
+                    if (WIN_H - 94..WIN_H - 50).contains(&my) {
+                        self.sidebar_idx = 8;
+                        self.sidebar_focused = false;
+                        self.overlay = OverlayModal::SortSearch {
+                            mode_search: true,
+                            kbd_row: 0,
+                            kbd_col: 0,
+                        };
+                        return;
+                    }
+                }
+                // Mini-player bar at bottom -> switch to Now Playing
+                if my >= WIN_H - 96 && mx >= 64 && self.daemon.current_track_id.is_some() {
+                    if (WIN_W / 2 - 24..WIN_W / 2 + 24).contains(&mx) {
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::TogglePlayPause)
+                        {
+                            self.sync_daemon_state(st);
+                        }
+                    } else {
+                        self.screen = Screen::NowPlaying;
+                    }
+                    return;
+                }
+                // List rows
+                let list_y = 118;
+                let list_h = 540;
+                if mx >= 88 && (list_y..list_y + list_h).contains(&my) && !self.rows.is_empty() {
+                    let scroll_y = self.list_scroll.value.round() as i32;
+                    let idx = ((my - list_y + scroll_y) / 56) as usize;
+                    if idx < self.rows.len() {
+                        self.selected_idx = idx;
+                        self.handle_library_action(ActionEvent::A, ipc);
+                    }
+                }
+            }
+            Screen::NowPlaying => {
+                if self.np_mode == NowPlayingMode::FullscreenLyrics {
+                    if (self.hud_theme_rect.x()..self.hud_theme_rect.x() + self.hud_theme_rect.width() as i32)
+                        .contains(&mx)
+                        && (self.hud_theme_rect.y() - 4..self.hud_theme_rect.y() + self.hud_theme_rect.height() as i32 + 4)
+                            .contains(&my)
+                    {
+                        let cur_row = ThemeId::ALL
+                            .iter()
+                            .position(|&t| t == self.theme)
+                            .unwrap_or(0);
+                        self.overlay = OverlayModal::Theme { row: cur_row };
+                        return;
+                    }
+                    if (self.hud_blur_rect.x()..self.hud_blur_rect.x() + self.hud_blur_rect.width() as i32)
+                        .contains(&mx)
+                        && (self.hud_blur_rect.y() - 4..self.hud_blur_rect.y() + self.hud_blur_rect.height() as i32 + 4)
+                            .contains(&my)
+                    {
+                        self.lyrics_blur = self.lyrics_blur.next();
+                        self.backdrop_dirty = true;
+                        self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                        return;
+                    }
+                }
+                if self.np_mode == NowPlayingMode::SplitView {
+                    let art_x = 40;
+                    let meta_y = 456;
+                    // Heart icon
+                    if (art_x + 300..art_x + 350).contains(&mx)
+                        && (meta_y..meta_y + 38).contains(&my)
+                    {
+                        if let Some(tid) = self.daemon.current_track_id {
+                            let _ = ipc.request(&ClientRequest::ToggleFavorite(tid));
+                            if let Some(t) = self.tracks.iter_mut().find(|t| t.id == tid) {
+                                t.is_favorite = !t.is_favorite;
+                            }
+                        }
+                        return;
+                    }
+                    // Progress bar click-to-seek
+                    let bar_y = meta_y + 110;
+                    if (art_x..art_x + 340).contains(&mx)
+                        && (bar_y - 12..bar_y + 16).contains(&my)
+                        && self.daemon.duration_ms > 0
+                    {
+                        let frac = ((mx - art_x) as f64 / 340.0).clamp(0.0, 1.0);
+                        let target_ms = (frac * self.daemon.duration_ms as f64).round() as u64;
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::SeekMs(target_ms))
+                        {
+                            self.sync_daemon_state(st);
+                        }
+                        return;
+                    }
+                    // Transport controls
+                    let ctrl_y = bar_y + 42;
+                    if (ctrl_y - 8..ctrl_y + 40).contains(&my) {
+                        if (art_x + 26..art_x + 74).contains(&mx) {
+                            self.handle_now_playing_action(ActionEvent::Select, ipc);
+                        } else if (art_x + 86..art_x + 134).contains(&mx) {
+                            self.handle_now_playing_action(ActionEvent::L1, ipc);
+                        } else if (art_x + 142..art_x + 198).contains(&mx) {
+                            self.handle_now_playing_action(ActionEvent::A, ipc);
+                        } else if (art_x + 206..art_x + 254).contains(&mx) {
+                            self.handle_now_playing_action(ActionEvent::R1, ipc);
+                        } else if (art_x + 266..art_x + 314).contains(&mx) {
+                            if let Ok(DaemonResponse::State(st)) =
+                                ipc.request(&ClientRequest::CycleRepeat)
+                            {
+                                let lbl = st.repeat_mode.label();
+                                self.sync_daemon_state(st);
+                                self.set_toast(format!("Repeat: {lbl}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_library_action(&mut self, act: ActionEvent, ipc: &mut IpcClient) {
+        if self.sidebar_focused {
+            const SIDEBAR_ITEMS: usize = 9; // 0..4: LibraryTab, 5: Theme, 6: Settings, 7: EQ, 8: Search
+            match act {
+                ActionEvent::Up => {
+                    self.sidebar_idx = if self.sidebar_idx == 0 {
+                        SIDEBAR_ITEMS - 1
+                    } else {
+                        self.sidebar_idx - 1
+                    };
+                    if let Some(&tab) = LibraryTab::ALL.get(self.sidebar_idx) {
+                        self.lib_tab = tab;
+                        self.group_filter = None;
+                        self.selected_idx = 0;
+                        self.rebuild_rows();
+                    }
+                }
+                ActionEvent::Down => {
+                    self.sidebar_idx = (self.sidebar_idx + 1) % SIDEBAR_ITEMS;
+                    if let Some(&tab) = LibraryTab::ALL.get(self.sidebar_idx) {
+                        self.lib_tab = tab;
+                        self.group_filter = None;
+                        self.selected_idx = 0;
+                        self.rebuild_rows();
+                    }
+                }
+                ActionEvent::Right | ActionEvent::B => {
+                    self.sidebar_focused = false;
+                }
+                ActionEvent::A => match self.sidebar_idx {
+                    0..=4 => {
+                        self.sidebar_focused = false;
+                    }
+                    5 => {
+                        self.sidebar_focused = false;
+                        let cur_row = ThemeId::ALL
+                            .iter()
+                            .position(|&t| t == self.theme)
+                            .unwrap_or(0);
+                        self.overlay = OverlayModal::Theme { row: cur_row };
+                    }
+                    6 => {
+                        self.sidebar_focused = false;
+                        self.overlay = OverlayModal::Settings { tab: 0, row: 0 };
+                    }
+                    7 => {
+                        self.sidebar_focused = false;
+                        self.overlay = OverlayModal::EqDsp { row: 0 };
+                    }
+                    8 => {
+                        self.sidebar_focused = false;
+                        self.overlay = OverlayModal::SortSearch {
+                            mode_search: true,
+                            kbd_row: 0,
+                            kbd_col: 0,
+                        };
+                    }
+                    _ => {}
+                },
+                ActionEvent::Y => {
+                    if self.daemon.current_track_id.is_some() {
+                        self.sidebar_focused = false;
+                        self.screen = Screen::NowPlaying;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match act {
+            ActionEvent::Left => {
+                self.sidebar_focused = true;
+                self.sidebar_idx = LibraryTab::ALL
+                    .iter()
+                    .position(|&t| t == self.lib_tab)
+                    .unwrap_or(0);
+            }
+            ActionEvent::Up => {
+                if self.selected_idx > 0 {
+                    self.selected_idx -= 1;
+                }
+            }
+            ActionEvent::Down => {
+                if self.selected_idx + 1 < self.rows.len() {
+                    self.selected_idx += 1;
+                }
+            }
+            ActionEvent::L1 => {
+                let idx = LibraryTab::ALL
+                    .iter()
+                    .position(|&t| t == self.lib_tab)
+                    .unwrap_or(0);
+                let prev = if idx == 0 {
+                    LibraryTab::ALL.len() - 1
+                } else {
+                    idx - 1
+                };
+                self.lib_tab = LibraryTab::ALL[prev];
+                self.sidebar_idx = prev;
+                self.group_filter = None;
+                self.selected_idx = 0;
+                self.rebuild_rows();
+            }
+            ActionEvent::R1 => {
+                let idx = LibraryTab::ALL
+                    .iter()
+                    .position(|&t| t == self.lib_tab)
+                    .unwrap_or(0);
+                let next = (idx + 1) % LibraryTab::ALL.len();
+                self.lib_tab = LibraryTab::ALL[next];
+                self.sidebar_idx = next;
+                self.group_filter = None;
+                self.selected_idx = 0;
+                self.rebuild_rows();
+            }
+            ActionEvent::L2 => {
+                self.selected_idx = self.selected_idx.saturating_sub(10);
+            }
+            ActionEvent::R2 => {
+                self.selected_idx = (self.selected_idx + 10).min(self.rows.len().saturating_sub(1));
+            }
+            ActionEvent::Select => {
+                self.overlay = OverlayModal::SortSearch {
+                    mode_search: false,
+                    kbd_row: 0,
+                    kbd_col: 0,
+                };
+            }
+            ActionEvent::A => {
+                if let Some(row) = self.rows.get(self.selected_idx).cloned() {
+                    match row {
+                        ListRow::Group {
+                            title, track_ids, ..
+                        } => {
+                            if !track_ids.is_empty() {
+                                self.group_filter = Some(title);
+                                self.group_tracks = track_ids;
+                                self.selected_idx = 0;
+                                self.rebuild_rows();
+                            }
+                        }
+                        ListRow::Track(tid) => {
+                            let queue: Vec<u32> = self
+                                .rows
+                                .iter()
+                                .filter_map(|r| match r {
+                                    ListRow::Track(id) => Some(*id),
+                                    ListRow::Group { .. } => None,
+                                })
+                                .collect();
+                            let start_index =
+                                queue.iter().position(|&id| id == tid).unwrap_or(0);
+                            if let Ok(DaemonResponse::State(st)) = ipc.request(
+                                &ClientRequest::PlayQueue {
+                                    track_ids: queue,
+                                    start_index,
+                                },
+                            ) {
+                                self.daemon = st;
+                                self.screen = Screen::NowPlaying;
+                            }
+                        }
+                    }
+                }
+            }
+            ActionEvent::B => {
+                if self.group_filter.is_some() {
+                    self.group_filter = None;
+                    self.selected_idx = 0;
+                    self.rebuild_rows();
+                } else if self.daemon.current_track_id.is_some() {
+                    self.screen = Screen::NowPlaying;
+                }
+            }
+            ActionEvent::Y => {
+                if self.daemon.current_track_id.is_some() {
+                    self.screen = Screen::NowPlaying;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_now_playing_action(&mut self, act: ActionEvent, ipc: &mut IpcClient) {
+        match act {
+            ActionEvent::A => {
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::TogglePlayPause)
+                {
+                    self.sync_daemon_state(st);
+                }
+            }
+            ActionEvent::B => {
+                self.screen = Screen::Library;
+            }
+            ActionEvent::Y => {
+                self.prev_np_mode = self.np_mode;
+                self.np_mode = self.np_mode.next();
+                self.mode_fade = 0.0;
+            }
+            ActionEvent::Left => {
+                self.seeking_active = true;
+                self.seek_hide_at = Instant::now();
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SeekRelativeMs(-5000))
+                {
+                    self.sync_daemon_state(st);
+                }
+            }
+            ActionEvent::Right => {
+                self.seeking_active = true;
+                self.seek_hide_at = Instant::now();
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SeekRelativeMs(5000))
+                {
+                    self.sync_daemon_state(st);
+                }
+            }
+            ActionEvent::L1 => {
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::Prev) {
+                    self.sync_daemon_state(st);
+                }
+            }
+            ActionEvent::R1 => {
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::Next) {
+                    self.sync_daemon_state(st);
+                }
+            }
+            ActionEvent::L2 => {
+                self.seeking_active = true;
+                self.seek_hide_at = Instant::now();
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SeekRelativeMs(-15000))
+                {
+                    self.sync_daemon_state(st);
+                }
+            }
+            ActionEvent::R2 => {
+                self.seeking_active = true;
+                self.seek_hide_at = Instant::now();
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SeekRelativeMs(15000))
+                {
+                    self.sync_daemon_state(st);
+                }
+            }
+            ActionEvent::Up => {
+                let v = (self.daemon.volume + 0.05).min(1.0);
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetVolume(v)) {
+                    let pct = (st.volume * 100.0).round() as u32;
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Volume {pct}%"));
+                }
+            }
+            ActionEvent::Down => {
+                let v = (self.daemon.volume - 0.05).max(0.0);
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetVolume(v)) {
+                    let pct = (st.volume * 100.0).round() as u32;
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Volume {pct}%"));
+                }
+            }
+            ActionEvent::Select => {
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SetShuffle(!self.daemon.shuffle))
+                {
+                    let shuffle = st.shuffle;
+                    self.sync_daemon_state(st);
+                    self.set_toast(if shuffle {
+                        "Shuffle On"
+                    } else {
+                        "Shuffle Off"
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn adjust_setting_row(&mut self, tab: usize, row: usize, dir: i32, ipc: &mut IpcClient) {
+        let s_tab = SettingsTab::ALL[tab.min(SettingsTab::ALL.len() - 1)];
+        match (s_tab, row) {
+            (SettingsTab::AudioDac, 0) => {
+                let next_m = if dir >= 0 {
+                    self.daemon.output_mode.next()
+                } else {
+                    self.daemon.output_mode.prev()
+                };
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetOutputMode(next_m)) {
+                    let lbl = st.active_dac_name.clone();
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Output: {lbl}"));
+                }
+            }
+            (SettingsTab::AudioDac, 1) => {
+                let next_v = !self.daemon.usb_dac_host;
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetUsbDacHost(next_v)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(if next_v {
+                        "Bottom USB-C Host: ON"
+                    } else {
+                        "Bottom USB-C Host: OFF (Charging)"
+                    });
+                }
+            }
+            (SettingsTab::AudioDac, 2) => {
+                let next_bp = !self.daemon.bit_perfect;
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetBitPerfect(next_bp)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(if next_bp {
+                        "Clean DAC / Bit-Perfect: ON"
+                    } else {
+                        "Clean DAC / Bit-Perfect: OFF"
+                    });
+                }
+            }
+            (SettingsTab::AudioDac, 3) => {
+                let next_rg = if dir >= 0 {
+                    self.daemon.replay_gain_mode.next()
+                } else {
+                    self.daemon.replay_gain_mode.prev()
+                };
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SetReplayGainMode(next_rg))
+                {
+                    let lbl = st.replay_gain_mode.label();
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("ReplayGain: {lbl}"));
+                }
+            }
+            (SettingsTab::AudioDac, 4) => {
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::RefreshDac) {
+                    let name = st.active_dac_name.clone();
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("DAC Rescanned: {name}"));
+                }
+            }
+            (SettingsTab::Appearance, 0) => {
+                self.theme = if dir >= 0 {
+                    self.theme.next()
+                } else {
+                    self.theme.prev()
+                };
+                self.backdrop_dirty = true;
+                self.set_toast(format!("Theme: {}", self.theme.label()));
+            }
+            (SettingsTab::Appearance, 1) => {
+                self.lyrics_blur = if dir >= 0 {
+                    self.lyrics_blur.next()
+                } else {
+                    self.lyrics_blur.prev()
+                };
+                self.backdrop_dirty = true;
+                self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+            }
+            (SettingsTab::Appearance, 2) => {
+                if let Ok(DaemonResponse::Library(v)) = ipc.request(&ClientRequest::RescanLibrary) {
+                    self.tracks = v;
+                    self.loaded_lyrics_track = 0;
+                    self.rebuild_rows();
+                    self.set_toast(format!("Scanned {} tracks", self.tracks.len()));
+                }
+            }
+            (SettingsTab::Lyrics, 0) => {
+                let step = if dir >= 0 { 50_i64 } else { -50_i64 };
+                self.lyrics_offset_ms = (self.lyrics_offset_ms + step).clamp(-1000, 1000);
+                self.set_toast(format!("Lyrics Offset: {:+} ms", self.lyrics_offset_ms));
+            }
+            (SettingsTab::Lyrics, 1) => {
+                self.np_mode = if self.np_mode == NowPlayingMode::FullscreenLyrics {
+                    NowPlayingMode::SplitView
+                } else {
+                    NowPlayingMode::FullscreenLyrics
+                };
+                self.set_toast(match self.np_mode {
+                    NowPlayingMode::FullscreenLyrics => "Lyrics View: Fullscreen",
+                    _ => "Lyrics View: Split View",
+                });
+            }
+            (SettingsTab::PowerCool, 0) => {
+                self.eco_mode = !self.eco_mode;
+                self.set_toast(if self.eco_mode {
+                    "Eco/Cool Mode: ON (30fps)"
+                } else {
+                    "Eco/Cool Mode: OFF (60fps)"
+                });
+            }
+            (SettingsTab::PowerCool, 1) => {
+                let steps = [0_u16, 30, 60, 120];
+                let idx = steps
+                    .iter()
+                    .position(|&s| s == self.auto_screen_off_secs)
+                    .unwrap_or(0);
+                let nxt = if dir >= 0 {
+                    (idx + 1) % steps.len()
+                } else if idx == 0 {
+                    steps.len() - 1
+                } else {
+                    idx - 1
+                };
+                self.auto_screen_off_secs = steps[nxt];
+                self.set_toast(if self.auto_screen_off_secs == 0 {
+                    "Auto Screen Off: Never".to_string()
+                } else {
+                    format!("Auto Screen Off: {}s", self.auto_screen_off_secs)
+                });
+            }
+            (SettingsTab::PowerCool, 2) => {
+                let steps = [0_u16, 15, 30, 45, 60];
+                let cur_mins = self
+                    .daemon
+                    .sleep_remaining_secs
+                    .map_or(0, |s| (s / 60) as u16);
+                let cur_idx = steps.iter().position(|&m| m >= cur_mins).unwrap_or(0);
+                let nxt_idx = if dir >= 0 {
+                    (cur_idx + 1) % steps.len()
+                } else if cur_idx == 0 {
+                    steps.len() - 1
+                } else {
+                    cur_idx - 1
+                };
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SetSleepTimerMins(steps[nxt_idx]))
+                {
+                    self.sync_daemon_state(st);
+                }
+            }
+            (SettingsTab::PowerCool, 3) => {
+                self.overlay = OverlayModal::None;
+                self.screen_off = true;
+            }
+            (SettingsTab::Controls, 0) => {
+                self.input_layout = self.input_layout.next();
+                self.set_toast(format!("Layout: {}", self.input_layout.label()));
+            }
+            (SettingsTab::Controls, 1) => {
+                self.input_diag = String::from("Press any button on TrimUI Brick Pro...");
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_settings_action(
+        &mut self,
+        act: ActionEvent,
+        mut tab: usize,
+        mut row: usize,
+        ipc: &mut IpcClient,
+    ) {
+        let total_tabs = SettingsTab::ALL.len();
+        match act {
+            ActionEvent::B => {
+                self.overlay = OverlayModal::None;
+                return;
+            }
+            ActionEvent::L1 => {
+                tab = if tab == 0 { total_tabs - 1 } else { tab - 1 };
+                row = 0;
+            }
+            ActionEvent::R1 => {
+                tab = (tab + 1) % total_tabs;
+                row = 0;
+            }
+            ActionEvent::Up => {
+                let cnt = SettingsTab::ALL[tab.min(total_tabs - 1)].row_count();
+                row = if row == 0 { cnt - 1 } else { row - 1 };
+            }
+            ActionEvent::Down => {
+                let cnt = SettingsTab::ALL[tab.min(total_tabs - 1)].row_count();
+                row = (row + 1) % cnt;
+            }
+            ActionEvent::Left => self.adjust_setting_row(tab, row, -1, ipc),
+            ActionEvent::Right | ActionEvent::A => self.adjust_setting_row(tab, row, 1, ipc),
+            _ => {}
+        }
+        self.overlay = OverlayModal::Settings { tab, row };
+    }
+
+    fn handle_theme_action(&mut self, act: ActionEvent, mut row: usize) {
+        const TOTAL_ROWS: usize = 6; // 0..4: ThemeId::ALL, 5: Lyrics Blur
+        match act {
+            ActionEvent::B | ActionEvent::X => {
+                self.overlay = OverlayModal::None;
+                return;
+            }
+            ActionEvent::Up => {
+                row = if row == 0 { TOTAL_ROWS - 1 } else { row - 1 };
+                if let Some(&t) = ThemeId::ALL.get(row) {
+                    self.theme = t;
+                    self.backdrop_dirty = true;
+                }
+            }
+            ActionEvent::Down => {
+                row = (row + 1) % TOTAL_ROWS;
+                if let Some(&t) = ThemeId::ALL.get(row) {
+                    self.theme = t;
+                    self.backdrop_dirty = true;
+                }
+            }
+            ActionEvent::Left | ActionEvent::Right => {
+                if row == 5 {
+                    self.lyrics_blur = if act == ActionEvent::Right {
+                        self.lyrics_blur.next()
+                    } else {
+                        self.lyrics_blur.prev()
+                    };
+                    self.backdrop_dirty = true;
+                    self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                }
+            }
+            ActionEvent::A => {
+                if row < 5 {
+                    if let Some(&t) = ThemeId::ALL.get(row) {
+                        self.theme = t;
+                        self.backdrop_dirty = true;
+                        self.set_toast(format!("Theme: {}", self.theme.label()));
+                    }
+                    self.overlay = OverlayModal::None;
+                    return;
+                }
+                self.lyrics_blur = self.lyrics_blur.next();
+                self.backdrop_dirty = true;
+                self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+            }
+            _ => {}
+        }
+        self.overlay = OverlayModal::Theme { row };
+    }
+
+    fn handle_eq_action(&mut self, act: ActionEvent, mut row: usize, ipc: &mut IpcClient) {
+        const TOTAL_ROWS: usize = 12; // 0: Preset, 1..5: 5 bands, 6: Balance, 7: Preamp, 8: Crossfade, 9: Sleep, 10: Theme, 11: Lyrics Blur
+        match act {
+            ActionEvent::B | ActionEvent::F1 => {
+                self.overlay = OverlayModal::None;
+                return;
+            }
+            ActionEvent::Up => {
+                row = if row == 0 { TOTAL_ROWS - 1 } else { row - 1 };
+            }
+            ActionEvent::Down => {
+                row = (row + 1) % TOTAL_ROWS;
+            }
+            ActionEvent::A => {
+                if row == 10 {
+                    self.theme = self.theme.next();
+                    self.backdrop_dirty = true;
+                    self.set_toast(format!("Theme: {}", self.theme.label()));
+                } else if row == 11 {
+                    self.lyrics_blur = self.lyrics_blur.next();
+                    self.backdrop_dirty = true;
+                    self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                }
+            }
+            ActionEvent::Left | ActionEvent::Right => {
+                let dir = if act == ActionEvent::Right { 1.0_f32 } else { -1.0_f32 };
+                match row {
+                    0 => {
+                        let cur = EqPreset::ALL
+                            .iter()
+                            .position(|&p| p == self.daemon.eq_preset)
+                            .unwrap_or(0);
+                        let nxt = if dir > 0.0 {
+                            (cur + 1) % EqPreset::ALL.len()
+                        } else if cur == 0 {
+                            EqPreset::ALL.len() - 1
+                        } else {
+                            cur - 1
+                        };
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::SetEqPreset(EqPreset::ALL[nxt]))
+                        {
+                            self.daemon = st;
+                        }
+                    }
+                    1..=5 => {
+                        let band = row - 1;
+                        let g = (self.daemon.eq_gains_db[band] + dir * 0.5).clamp(-12.0, 12.0);
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::SetEqBand { band, gain_db: g })
+                        {
+                            self.daemon = st;
+                        }
+                    }
+                    6 => {
+                        let b = (self.daemon.balance + dir * 0.1).clamp(-1.0, 1.0);
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::SetBalance(b))
+                        {
+                            self.daemon = st;
+                        }
+                    }
+                    7 => {
+                        let p = (self.daemon.preamp_db + dir * 0.5).clamp(-6.0, 6.0);
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::SetPreamp(p))
+                        {
+                            self.daemon = st;
+                        }
+                    }
+                    8 => {
+                        let cf = if dir > 0.0 {
+                            (self.daemon.crossfade_secs + 1).min(8)
+                        } else {
+                            self.daemon.crossfade_secs.saturating_sub(1)
+                        };
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::SetCrossfadeSecs(cf))
+                        {
+                            self.daemon = st;
+                        }
+                    }
+                    9 => {
+                        let steps = [0_u16, 15, 30, 45, 60];
+                        let cur_mins = self
+                            .daemon
+                            .sleep_remaining_secs
+                            .map_or(0, |s| (s / 60) as u16);
+                        let cur_idx = steps
+                            .iter()
+                            .position(|&m| m >= cur_mins)
+                            .unwrap_or(0);
+                        let nxt_idx = if dir > 0.0 {
+                            (cur_idx + 1) % steps.len()
+                        } else if cur_idx == 0 {
+                            steps.len() - 1
+                        } else {
+                            cur_idx - 1
+                        };
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::SetSleepTimerMins(steps[nxt_idx]))
+                        {
+                            self.daemon = st;
+                        }
+                    }
+                    10 => {
+                        self.theme = if dir > 0.0 {
+                            self.theme.next()
+                        } else {
+                            self.theme.prev()
+                        };
+                        self.backdrop_dirty = true;
+                        self.set_toast(format!("Theme: {}", self.theme.label()));
+                    }
+                    11 => {
+                        self.lyrics_blur = if dir > 0.0 {
+                            self.lyrics_blur.next()
+                        } else {
+                            self.lyrics_blur.prev()
+                        };
+                        self.backdrop_dirty = true;
+                        self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.overlay = OverlayModal::EqDsp { row };
+    }
+
+    fn handle_context_action(&mut self, act: ActionEvent, mut row: usize, ipc: &mut IpcClient) {
+        const ITEMS: usize = 7;
+        match act {
+            ActionEvent::B | ActionEvent::X => {
+                self.overlay = OverlayModal::None;
+                return;
+            }
+            ActionEvent::Up => {
+                row = if row == 0 { ITEMS - 1 } else { row - 1 };
+                self.overlay = OverlayModal::ContextMenu { row };
+            }
+            ActionEvent::Down => {
+                row = (row + 1) % ITEMS;
+                self.overlay = OverlayModal::ContextMenu { row };
+            }
+            ActionEvent::Left | ActionEvent::Right => {
+                let fwd = act == ActionEvent::Right;
+                if row == 5 {
+                    self.theme = if fwd { self.theme.next() } else { self.theme.prev() };
+                    self.backdrop_dirty = true;
+                    self.set_toast(format!("Theme: {}", self.theme.label()));
+                } else if row == 6 {
+                    self.lyrics_blur = if fwd {
+                        self.lyrics_blur.next()
+                    } else {
+                        self.lyrics_blur.prev()
+                    };
+                    self.backdrop_dirty = true;
+                    self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                }
+            }
+            ActionEvent::A => {
+                match row {
+                    0 => {
+                        if let Some(tid) = self.daemon.current_track_id {
+                            let _ = ipc.request(&ClientRequest::ToggleFavorite(tid));
+                            let mut toggled_fav = None;
+                            if let Some(t) = self.tracks.iter_mut().find(|t| t.id == tid) {
+                                t.is_favorite = !t.is_favorite;
+                                toggled_fav = Some(t.is_favorite);
+                            }
+                            if let Some(fav) = toggled_fav {
+                                self.set_toast(if fav {
+                                    "Added to Favorites"
+                                } else {
+                                    "Removed from Favorites"
+                                });
+                            }
+                        }
+                    }
+                    1 => {
+                        if let Some(tr) = self.current_track().cloned() {
+                            self.lib_tab = LibraryTab::Albums;
+                            self.group_tracks = self
+                                .tracks
+                                .iter()
+                                .filter(|t| t.album == tr.album)
+                                .map(|t| t.id)
+                                .collect();
+                            self.group_filter = Some(tr.album);
+                            self.screen = Screen::Library;
+                            self.rebuild_rows();
+                        }
+                    }
+                    2 => {
+                        if let Some(tr) = self.current_track().cloned() {
+                            let art = tr
+                                .artists
+                                .first()
+                                .cloned()
+                                .unwrap_or(tr.display_artist);
+                            self.lib_tab = LibraryTab::Artists;
+                            self.group_tracks = self
+                                .tracks
+                                .iter()
+                                .filter(|t| t.artists.contains(&art))
+                                .map(|t| t.id)
+                                .collect();
+                            self.group_filter = Some(art);
+                            self.screen = Screen::Library;
+                            self.rebuild_rows();
+                        }
+                    }
+                    3 => {
+                        if let Ok(DaemonResponse::State(st)) =
+                            ipc.request(&ClientRequest::CycleRepeat)
+                        {
+                            let rep_label = st.repeat_mode.label();
+                            self.daemon = st;
+                            self.set_toast(format!("Repeat: {rep_label}"));
+                        }
+                    }
+                    4 => {
+                        if let Ok(DaemonResponse::Library(v)) =
+                            ipc.request(&ClientRequest::RescanLibrary)
+                        {
+                            self.tracks = v;
+                            self.loaded_lyrics_track = 0;
+                            self.rebuild_rows();
+                            self.set_toast(format!("Scanned {} tracks", self.tracks.len()));
+                        }
+                    }
+                    5 => {
+                        self.theme = self.theme.next();
+                        self.backdrop_dirty = true;
+                        self.set_toast(format!("Theme: {}", self.theme.label()));
+                        return;
+                    }
+                    6 => {
+                        self.lyrics_blur = self.lyrics_blur.next();
+                        self.backdrop_dirty = true;
+                        self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                        return;
+                    }
+                    _ => {}
+                }
+                self.overlay = OverlayModal::None;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_sort_search_action(
+        &mut self,
+        act: ActionEvent,
+        mut mode_search: bool,
+        mut kbd_row: usize,
+        mut kbd_col: usize,
+    ) {
+        match act {
+            ActionEvent::B | ActionEvent::Select => {
+                self.overlay = OverlayModal::None;
+                return;
+            }
+            ActionEvent::L1 | ActionEvent::R1 => {
+                mode_search = !mode_search;
+            }
+            ActionEvent::Up => {
+                if mode_search {
+                    kbd_row = if kbd_row == 0 {
+                        KBD_ROWS.len() - 1
+                    } else {
+                        kbd_row - 1
+                    };
+                }
+            }
+            ActionEvent::Down => {
+                if mode_search {
+                    kbd_row = (kbd_row + 1) % KBD_ROWS.len();
+                }
+            }
+            ActionEvent::Left => {
+                if mode_search {
+                    kbd_col = if kbd_col == 0 { 9 } else { kbd_col - 1 };
+                } else {
+                    self.sort_order = self.sort_order.next();
+                    self.rebuild_rows();
+                }
+            }
+            ActionEvent::Right => {
+                if mode_search {
+                    kbd_col = (kbd_col + 1) % 10;
+                } else {
+                    self.sort_order = self.sort_order.next();
+                    self.rebuild_rows();
+                }
+            }
+            ActionEvent::A => {
+                if mode_search {
+                    if let Some(ch) = KBD_ROWS[kbd_row].chars().nth(kbd_col) {
+                        match ch {
+                            '<' => {
+                                self.search_query.pop();
+                            }
+                            '-' => {
+                                self.search_query.clear();
+                            }
+                            '_' => {
+                                self.search_query.push(' ');
+                            }
+                            c => {
+                                self.search_query.push(c);
+                            }
+                        }
+                        self.rebuild_rows();
+                    }
+                } else {
+                    self.sort_order = self.sort_order.next();
+                    self.rebuild_rows();
+                }
+            }
+            _ => {}
+        }
+        self.overlay = OverlayModal::SortSearch {
+            mode_search,
+            kbd_row,
+            kbd_col,
+        };
+    }
+
+    fn ensure_wrapped_lyrics(&mut self, fonts: &FontEngine<'a>) {
+        let key = (self.loaded_lyrics_track, self.np_mode);
+        if self.wrapped_cache_key == Some(key) {
+            return;
+        }
+        self.wrapped_cache_key = Some(key);
+        let (_, _, w, _, font_px, _, _) = lyric_pane_layout(self.np_mode);
+        let max_w = (w - 8).max(120) as u32;
+        self.wrapped_lyrics = self
+            .lyrics
+            .lines
+            .iter()
+            .map(|line| {
+                let sz = if line.is_backing {
+                    font_px.saturating_sub(6)
+                } else {
+                    font_px
+                };
+                wrap_lyric_line(fonts, FontFace::InterBold, sz, line, max_w)
+            })
+            .collect();
+    }
+
+    pub fn update_animations(
+        &mut self,
+        dt: f32,
+        creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+        fonts: &FontEngine<'a>,
+    ) -> bool {
+        let mut animating = false;
+
+        if self.seeking_active && self.seek_hide_at.elapsed().as_secs_f32() > 1.8 {
+            self.seeking_active = false;
+        }
+
+        if self.mode_fade < 1.0 {
+            self.mode_fade = (self.mode_fade + dt / 0.24).min(1.0);
+            animating = true;
+        }
+
+        // Sync cover art & lyrics if track changed
+        if let Some(tid) = self.daemon.current_track_id {
+            if self.cover.track_id != tid {
+                if let Some(tr) = self.tracks.iter().find(|t| t.id == tid).cloned() {
+                    if let Ok(bundle) = CoverArtBundle::load_for_track(
+                        tid,
+                        &tr.path,
+                        self.theme,
+                        self.lyrics_blur,
+                        creator,
+                    ) {
+                        self.cover = bundle;
+                        self.backdrop_dirty = false;
+                    }
+                }
+            } else if self.backdrop_dirty {
+                self.cover
+                    .rebuild_backdrops(self.theme, self.lyrics_blur, creator);
+                self.backdrop_dirty = false;
+            }
+            if self.loaded_lyrics_track != tid {
+                self.loaded_lyrics_track = tid;
+                self.lyrics = self
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .and_then(|t| {
+                        load_lyrics_for_track_meta(
+                            &t.path,
+                            Some(&t.title),
+                            Some(&t.display_artist),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                self.wrapped_cache_key = None;
+                self.lyric_scroll = Spring::new(0.0);
+            }
+        } else if self.backdrop_dirty {
+            self.cover
+                .rebuild_backdrops(self.theme, self.lyrics_blur, creator);
+            self.backdrop_dirty = false;
+        }
+
+        // List scroll spring
+        let row_h = 56.0_f32;
+        let visible_h = 490.0_f32;
+        let target_y = (self.selected_idx as f32 * row_h - visible_h * 0.4).max(0.0);
+        self.list_scroll.target = target_y;
+        if self.list_scroll.step(dt, 14.0) {
+            animating = true;
+        }
+
+        if !self.screen_off
+            && self.auto_screen_off_secs > 0
+            && self.last_input_at.elapsed().as_secs() >= u64::from(self.auto_screen_off_secs)
+        {
+            self.screen_off = true;
+        }
+
+        // Lyric scroll spring (pixel-exact from cached wrapped_lyrics, omega = 8.5)
+        self.ensure_wrapped_lyrics(fonts);
+        let pos_ms = self.lyrics_pos_ms();
+        if let Some(active) = self.lyrics.active_line_index(pos_ms) {
+            let (_, _, _, _, _, subline_h, para_gap) = lyric_pane_layout(self.np_mode);
+            let mut y_acc = 0.0_f32;
+            for (idx, wrapped) in self.wrapped_lyrics.iter().enumerate() {
+                if idx == active {
+                    break;
+                }
+                let lines_cnt = wrapped.len().max(1) as f32;
+                y_acc += lines_cnt * subline_h as f32 + para_gap as f32;
+            }
+            self.lyric_scroll.target = y_acc;
+        } else {
+            self.lyric_scroll.target = 0.0;
+        }
+        if self.lyric_scroll.step(dt, 8.5) {
+            animating = true;
+        }
+
+        // Cassette rotation at 60fps when playing
+        if self.daemon.is_playing && self.np_mode == NowPlayingMode::Cassette {
+            self.cassette_angle = (self.cassette_angle + f64::from(dt) * 1.8) % (2.0 * PI);
+            animating = true;
+        }
+
+        if self.daemon.is_playing && self.screen == Screen::NowPlaying {
+            animating = true;
+        }
+
+        animating
+    }
+
+    pub fn render(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        icons: &mut IconSet<'a>,
+    ) {
+        if self.screen_off {
+            canvas.set_clip_rect(Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)));
+            canvas.set_draw_color(Color::RGB(0, 0, 0));
+            let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+            canvas.set_clip_rect(None);
+            return;
+        }
+
+        let th = self.theme.colors();
+        canvas.set_blend_mode(BlendMode::Blend);
+        canvas.set_clip_rect(Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)));
+        canvas.set_draw_color(th.bg_base);
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+        match self.screen {
+            Screen::Library => self.render_library(canvas, fonts, icons),
+            Screen::NowPlaying => self.render_now_playing(canvas, fonts, icons),
+        }
+
+        match &self.overlay {
+            OverlayModal::None => {}
+            OverlayModal::EqDsp { row } => self.render_eq_modal(canvas, fonts, *row),
+            OverlayModal::Theme { row } => self.render_theme_modal(canvas, fonts, *row),
+            OverlayModal::Settings { tab, row } => self.render_settings_modal(canvas, fonts, *tab, *row),
+            OverlayModal::ContextMenu { row } => self.render_context_modal(canvas, fonts, *row),
+            OverlayModal::SortSearch {
+                mode_search,
+                kbd_row,
+                kbd_col,
+            } => self.render_sort_search_modal(canvas, fonts, *mode_search, *kbd_row, *kbd_col),
+        }
+
+        if self.hold_locked {
+            fill_rounded_rect_aa(canvas, WIN_W - 148, 18, 120, 32, 16, th.pill_bg);
+            draw_rounded_border(canvas, WIN_W - 148, 18, 120, 32, 16, th.border_subtle);
+            draw_icon(canvas, icons, "lock_hold", 24, WIN_W - 136, 22, ACCENT_AMBER);
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                13,
+                "HOLD",
+                WIN_W - 104,
+                26,
+                th.text_primary,
+            );
+        }
+
+        if let Some((msg, at)) = &self.status_toast {
+            if at.elapsed().as_secs_f32() < 2.2 {
+                let w = fonts.measure_width(FontFace::InterSemiBold, 14.0, msg) as i32 + 36;
+                let x = (WIN_W - w) / 2;
+                fill_rounded_rect_aa(canvas, x, 24, w, 36, 18, th.bg_card);
+                draw_rounded_border(canvas, x, 24, w, 36, 18, th.border_subtle);
+                fonts.draw_text_centered_y(
+                    canvas,
+                    FontFace::InterSemiBold,
+                    14,
+                    msg,
+                    x + 18,
+                    24,
+                    36,
+                    th.text_primary,
+                );
+            }
+        }
+
+        self.render_keycap_hint_bar(canvas, fonts);
+        canvas.set_clip_rect(None);
+    }
+
+    fn render_library(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        icons: &mut IconSet<'a>,
+    ) {
+        let th = self.theme.colors();
+        // Soft full-screen ambient backdrop (no hard horizontal cut)
+        self.cover.backdrop.set_alpha_mod(if th.is_glass { 195 } else { 95 });
+        let _ = canvas.copy(
+            &self.cover.backdrop,
+            None,
+            Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)),
+        );
+        self.cover.backdrop.set_alpha_mod(255);
+
+        // Left slim icon rail (64px)
+        canvas.set_draw_color(th.rail_bg);
+        let _ = canvas.fill_rect(Rect::new(0, 0, 64, WIN_H as u32));
+        canvas.set_draw_color(if self.sidebar_focused { th.accent } else { th.border_subtle });
+        let _ = canvas.fill_rect(Rect::new(if self.sidebar_focused { 62 } else { 63 }, 0, if self.sidebar_focused { 2 } else { 1 }, WIN_H as u32));
+
+        for (i, tab) in LibraryTab::ALL.iter().enumerate() {
+            let y = 36 + i as i32 * 56;
+            let active = *tab == self.lib_tab;
+            let focused = self.sidebar_focused && self.sidebar_idx == i;
+            if focused {
+                fill_rounded_rect_aa(
+                    canvas,
+                    12,
+                    y - 2,
+                    40,
+                    40,
+                    11,
+                    Color::RGBA(th.accent.r, th.accent.g, th.accent.b, 72),
+                );
+                fill_rounded_rect_aa(canvas, 14, y, 36, 36, 10, th.pill_bg);
+                draw_rounded_border(canvas, 12, y - 2, 40, 40, 11, th.accent);
+            } else if active {
+                fill_rounded_rect_aa(canvas, 14, y, 36, 36, 10, th.pill_bg);
+                draw_rounded_border(canvas, 14, y, 36, 36, 10, th.border_subtle);
+            }
+            let tint = if focused || active { th.accent } else { th.text_muted };
+            draw_icon(canvas, icons, tab.icon_name(), 24, 20, y + 6, tint);
+        }
+
+        // Bottom Theme (4-swatch) / Settings / EQ / Search icons in rail
+        let theme_focused = self.sidebar_focused && self.sidebar_idx == 5;
+        if theme_focused {
+            fill_rounded_rect_aa(
+                canvas,
+                12,
+                WIN_H - 230,
+                40,
+                40,
+                11,
+                Color::RGBA(th.accent.r, th.accent.g, th.accent.b, 72),
+            );
+            draw_rounded_border(canvas, 12, WIN_H - 230, 40, 40, 11, th.accent);
+        } else {
+            fill_rounded_rect_aa(canvas, 14, WIN_H - 228, 36, 36, 10, th.pill_bg);
+            draw_rounded_border(canvas, 14, WIN_H - 228, 36, 36, 10, th.border_subtle);
+        }
+        // 2x2 Theme Swatch icon inside 24x24 center (20, WIN_H - 222)
+        fill_rounded_rect_aa(canvas, 22, WIN_H - 220, 9, 9, 3, th.accent);
+        fill_rounded_rect_aa(canvas, 33, WIN_H - 220, 9, 9, 3, th.accent_secondary);
+        fill_rounded_rect_aa(canvas, 22, WIN_H - 209, 9, 9, 3, th.text_primary);
+        fill_rounded_rect_aa(canvas, 33, WIN_H - 209, 9, 9, 3, ACCENT_AMBER);
+
+        let settings_focused = self.sidebar_focused && self.sidebar_idx == 6;
+        if settings_focused {
+            fill_rounded_rect_aa(
+                canvas,
+                12,
+                WIN_H - 184,
+                40,
+                40,
+                11,
+                Color::RGBA(th.accent.r, th.accent.g, th.accent.b, 72),
+            );
+            draw_rounded_border(canvas, 12, WIN_H - 184, 40, 40, 11, th.accent);
+        }
+        draw_icon(
+            canvas,
+            icons,
+            "settings",
+            24,
+            20,
+            WIN_H - 176,
+            if settings_focused { th.accent } else { th.text_muted },
+        );
+
+        let eq_focused = self.sidebar_focused && self.sidebar_idx == 7;
+        if eq_focused {
+            fill_rounded_rect_aa(
+                canvas,
+                12,
+                WIN_H - 138,
+                40,
+                40,
+                11,
+                Color::RGBA(th.accent.r, th.accent.g, th.accent.b, 72),
+            );
+            draw_rounded_border(canvas, 12, WIN_H - 138, 40, 40, 11, th.accent);
+        }
+        draw_icon(
+            canvas,
+            icons,
+            "eq",
+            24,
+            20,
+            WIN_H - 130,
+            if eq_focused { th.accent } else { th.text_muted },
+        );
+
+        let search_focused = self.sidebar_focused && self.sidebar_idx == 8;
+        if search_focused {
+            fill_rounded_rect_aa(
+                canvas,
+                12,
+                WIN_H - 92,
+                40,
+                40,
+                11,
+                Color::RGBA(th.accent.r, th.accent.g, th.accent.b, 72),
+            );
+            draw_rounded_border(canvas, 12, WIN_H - 92, 40, 40, 11, th.accent);
+        }
+        draw_icon(
+            canvas,
+            icons,
+            "search",
+            24,
+            20,
+            WIN_H - 84,
+            if search_focused { th.accent } else { th.text_muted },
+        );
+
+        // Editorial Header
+        let header_x = 96;
+        let title_str = self
+            .group_filter
+            .as_deref()
+            .unwrap_or_else(|| self.lib_tab.label());
+        fonts.draw_text(canvas, FontFace::InterBold, 34, title_str, header_x, 32, th.text_primary);
+
+        let sub = if self.search_query.is_empty() {
+            format!(
+                "{} items · Sort: {} · {}",
+                self.rows.len(),
+                self.sort_order.label(),
+                self.theme.label()
+            )
+        } else {
+            format!(
+                "Search: \"{}\" · {} matches",
+                self.search_query,
+                self.rows.len()
+            )
+        };
+        fonts.draw_text(canvas, FontFace::InterRegular, 14, &sub, header_x, 78, th.text_muted);
+
+        // Visible clickable Theme selector pill in Library top-right
+        let theme_lbl = format!("Theme: {}", self.theme.label());
+        let tp_w = (fonts.measure_width(FontFace::InterSemiBold, 13.0, &theme_lbl) as i32 + 40).max(168);
+        let tp_x = WIN_W - tp_w - 28;
+        fill_rounded_rect_aa(canvas, tp_x, 36, tp_w, 34, 17, th.pill_bg);
+        draw_rounded_border(canvas, tp_x, 36, tp_w, 34, 17, th.border_subtle);
+        fill_rounded_rect_aa(canvas, tp_x + 14, 49, 8, 8, 4, th.accent);
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::InterSemiBold,
+            13,
+            &theme_lbl,
+            tp_x + 28,
+            36,
+            34,
+            th.text_primary,
+        );
+
+        // Borderless list area
+        let list_y = 118;
+        let list_h = 540;
+        canvas.set_clip_rect(Some(Rect::new(88, list_y, (WIN_W - 112) as u32, list_h as u32)));
+
+        let scroll_y = self.list_scroll.value.round() as i32;
+        if self.rows.is_empty() {
+            let empty_title = if cfg!(unix) {
+                "No music files found in /mnt/SDCARD/Music or /MEDIA"
+            } else {
+                "No music files found in ./music"
+            };
+            let empty_hint = if cfg!(unix) {
+                "Put albums (.flac, .mp3, .wav, .m4a + .lrc/.elrc/.ttml) into /mnt/SDCARD/Music and press Settings -> Rescan."
+            } else {
+                "Drop .flac, .mp3, .wav, .m4a, or .ogg files (+ .lrc/.elrc/.ttml) into ./music and press X/C -> Rescan."
+            };
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                18,
+                empty_title,
+                header_x,
+                list_y + 40,
+                th.text_primary,
+            );
+            fonts.draw_text(
+                canvas,
+                FontFace::InterRegular,
+                14,
+                empty_hint,
+                header_x,
+                list_y + 72,
+                th.text_muted,
+            );
+        } else {
+            for (idx, row) in self.rows.iter().enumerate() {
+                let ry = list_y + idx as i32 * 56 - scroll_y;
+                if ry + 56 < list_y || ry > list_y + list_h {
+                    continue;
+                }
+                let selected = idx == self.selected_idx;
+                if selected {
+                    fill_rounded_rect_aa(canvas, 88, ry + 2, WIN_W - 120, 50, 10, th.row_select_bg);
+                    draw_rounded_border(canvas, 88, ry + 2, WIN_W - 120, 50, 10, th.border_subtle);
+                    if !self.sidebar_focused {
+                        fill_rounded_rect_aa(canvas, 88, ry + 13, 3, 28, 1, th.accent);
+                    }
+                }
+
+                match row {
+                    ListRow::Group {
+                        title, subtitle, ..
+                    } => {
+                        draw_icon(
+                            canvas,
+                            icons,
+                            self.lib_tab.icon_name(),
+                            24,
+                            104,
+                            ry + 15,
+                            if selected { th.accent } else { th.text_muted },
+                        );
+                        let t_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 16, title, 780);
+                        fonts.draw_text(
+                            canvas,
+                            FontFace::InterSemiBold,
+                            16,
+                            &t_fit,
+                            142,
+                            ry + 8,
+                            th.text_primary,
+                        );
+                        let s_fit = truncate_to_width(fonts, FontFace::InterRegular, 13, subtitle, 780);
+                        fonts.draw_text(
+                            canvas,
+                            FontFace::InterRegular,
+                            13,
+                            &s_fit,
+                            142,
+                            ry + 30,
+                            th.text_muted,
+                        );
+                    }
+                    ListRow::Track(tid) => {
+                        if let Some(tr) = self.tracks.iter().find(|t| t.id == *tid) {
+                            let is_cur = self.daemon.current_track_id == Some(tr.id);
+                            let title_col = if is_cur { th.accent } else { th.text_primary };
+                            let max_text_w = if tr.is_hires { 650 } else { 730 };
+                            let t_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 16, &tr.title, max_text_w);
+                            fonts.draw_text(
+                                canvas,
+                                FontFace::InterSemiBold,
+                                16,
+                                &t_fit,
+                                106,
+                                ry + 8,
+                                title_col,
+                            );
+                            let sub = format!("{} · {}", tr.display_artist, tr.album);
+                            let s_fit = truncate_to_width(fonts, FontFace::InterRegular, 13, &sub, max_text_w);
+                            fonts.draw_text(
+                                canvas,
+                                FontFace::InterRegular,
+                                13,
+                                &s_fit,
+                                106,
+                                ry + 30,
+                                th.text_muted,
+                            );
+                            if tr.is_hires {
+                                fill_rounded_rect_aa(canvas, WIN_W - 210, ry + 16, 58, 22, 11, th.pill_bg);
+                                draw_rounded_border(canvas, WIN_W - 210, ry + 16, 58, 22, 11, th.border_subtle);
+                                fonts.draw_text(
+                                    canvas,
+                                    FontFace::JetBrainsMono,
+                                    10,
+                                    "HI-RES",
+                                    WIN_W - 199,
+                                    ry + 21,
+                                    th.accent_secondary,
+                                );
+                            }
+                            let dur = format_ms(tr.duration_ms);
+                            fonts.draw_text(
+                                canvas,
+                                FontFace::JetBrainsMono,
+                                13,
+                                &dur,
+                                WIN_W - 110,
+                                ry + 19,
+                                th.text_muted,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        canvas.set_clip_rect(None);
+
+        // Bottom Mini-Player Bar (Liner / Theme style)
+        if let Some(tr) = self.current_track().cloned() {
+            canvas.set_draw_color(th.mini_bg);
+            let _ = canvas.fill_rect(Rect::new(64, WIN_H - 96, (WIN_W - 64) as u32, 62));
+            canvas.set_draw_color(th.border_subtle);
+            let _ = canvas.fill_rect(Rect::new(64, WIN_H - 96, (WIN_W - 64) as u32, 1));
+
+            if let Some(t36) = &self.cover.art_36 {
+                let _ = canvas.copy(t36, None, Some(Rect::new(84, WIN_H - 83, 36, 36)));
+            } else {
+                fill_rounded_rect_aa(canvas, 84, WIN_H - 83, 36, 36, 6, th.bg_card);
+                draw_icon(canvas, icons, "music_note", 24, 90, WIN_H - 77, th.text_muted);
+            }
+
+            let mp_title = truncate_to_width(fonts, FontFace::InterSemiBold, 15, &tr.title, 330);
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                15,
+                &mp_title,
+                132,
+                WIN_H - 84,
+                th.text_primary,
+            );
+            let mp_art = truncate_to_width(fonts, FontFace::InterRegular, 12, &tr.display_artist, 330);
+            fonts.draw_text(
+                canvas,
+                FontFace::InterRegular,
+                12,
+                &mp_art,
+                132,
+                WIN_H - 63,
+                th.text_muted,
+            );
+
+            // Center Play/Pause indicator
+            let play_icon = if self.daemon.is_playing { "pause" } else { "play" };
+            draw_icon(canvas, icons, play_icon, 24, WIN_W / 2 - 12, WIN_H - 77, th.text_primary);
+
+            // Slim 3px progress line at top of mini-player
+            let pos_ms = self.smooth_pos_ms();
+            draw_progress_bar(
+                canvas,
+                64,
+                WIN_H - 96,
+                WIN_W - 64,
+                pos_ms,
+                self.daemon.duration_ms,
+                false,
+                &th,
+            );
+        }
+    }
+
+    fn render_now_playing(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        icons: &mut IconSet<'a>,
+    ) {
+        // Full-bleed Liner Gaussian blurred backdrop (deeper blur in Fullscreen Lyrics)
+        let bg_tex = if self.np_mode == NowPlayingMode::FullscreenLyrics {
+            &self.cover.backdrop_full
+        } else {
+            &self.cover.backdrop
+        };
+        let _ = canvas.copy(
+            bg_tex,
+            None,
+            Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)),
+        );
+
+        match self.np_mode {
+            NowPlayingMode::SplitView => self.render_split_view(canvas, fonts, icons),
+            NowPlayingMode::FullscreenLyrics => self.render_fullscreen_lyrics(canvas, fonts, icons),
+            NowPlayingMode::Cassette => self.render_cassette_mode(canvas, fonts, icons),
+        }
+    }
+
+    fn render_split_view(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        icons: &mut IconSet<'a>,
+    ) {
+        let th = self.theme.colors();
+        let Some(tr) = self.current_track().cloned() else {
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                22,
+                "Nothing Playing — Press B/X to browse library",
+                220,
+                360,
+                th.text_primary,
+            );
+            return;
+        };
+
+        // Left Column (420px)
+        let art_x = 40;
+        let art_y = 92;
+
+        // Ambient colored glow behind album art
+        let _ = canvas.copy(
+            &self.cover.glow,
+            None,
+            Some(Rect::new(art_x - 36, art_y - 36, 412, 412)),
+        );
+
+        if let Some(t340) = &self.cover.art_340 {
+            let _ = canvas.copy(t340, None, Some(Rect::new(art_x, art_y, 340, 340)));
+            draw_rounded_border(canvas, art_x, art_y, 340, 340, 14, th.border_subtle);
+        } else {
+            fill_rounded_rect_aa(canvas, art_x, art_y, 340, 340, 14, th.bg_elevated);
+            draw_rounded_border(canvas, art_x, art_y, 340, 340, 14, th.border_subtle);
+            draw_icon(canvas, icons, "album", 32, art_x + 154, art_y + 154, th.text_dim);
+        }
+
+        // Title + Artist + Heart (pixel-exact truncation so text never touches Heart icon)
+        let meta_y = 456;
+        let title_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 24, &tr.title, 300);
+        fonts.draw_text(
+            canvas,
+            FontFace::InterSemiBold,
+            24,
+            &title_fit,
+            art_x,
+            meta_y,
+            th.text_primary,
+        );
+        let art_fit = truncate_to_width(fonts, FontFace::InterRegular, 16, &tr.display_artist, 300);
+        fonts.draw_text(
+            canvas,
+            FontFace::InterRegular,
+            16,
+            &art_fit,
+            art_x,
+            meta_y + 32,
+            th.text_muted,
+        );
+        let heart = if tr.is_favorite {
+            "heart_filled"
+        } else {
+            "heart_outline"
+        };
+        let heart_col = if tr.is_favorite {
+            th.accent
+        } else {
+            th.text_muted
+        };
+        draw_icon(canvas, icons, heart, 24, art_x + 314, meta_y + 6, heart_col);
+
+        // Quality badge pill + Live DAC / Bit-Perfect pill
+        let badge_text = format!(
+            "{}-BIT / {:.1}KHZ {}",
+            tr.bit_depth,
+            f64::from(tr.sample_rate) / 1000.0,
+            tr.codec
+        );
+        let bw = fonts.measure_width(FontFace::JetBrainsMono, 11.0, &badge_text) as i32 + 22;
+        fill_rounded_rect_aa(canvas, art_x, meta_y + 66, bw, 24, 12, th.pill_bg);
+        draw_rounded_border(canvas, art_x, meta_y + 66, bw, 24, 12, th.border_subtle);
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::JetBrainsMono,
+            11,
+            &badge_text,
+            art_x + 11,
+            meta_y + 66,
+            24,
+            th.text_muted,
+        );
+
+        let raw_dac_label = if self.daemon.cx31993_detected {
+            if self.daemon.bit_perfect {
+                "CX31993 · CLEAN"
+            } else {
+                "CX31993 USB DAC"
+            }
+        } else if !self.daemon.active_dac_name.is_empty()
+            && self.daemon.active_dac_name != "Brick Pro Speaker"
+        {
+            self.daemon.active_dac_name.as_str()
+        } else if self.daemon.headphones_plugged {
+            "3.5mm Headphone"
+        } else if self.daemon.bit_perfect {
+            "CLEAN DAC"
+        } else if self.daemon.active_dac_name.is_empty() {
+            "Brick Pro Speaker"
+        } else {
+            self.daemon.active_dac_name.as_str()
+        };
+        let avail_dw = (340 - bw - 8).max(40);
+        let dac_badge = truncate_to_width(
+            fonts,
+            FontFace::JetBrainsMono,
+            10,
+            raw_dac_label,
+            (avail_dw - 22).max(20) as u32,
+        );
+        let dw = (fonts.measure_width(FontFace::JetBrainsMono, 10.0, &dac_badge) as i32 + 22)
+            .min(avail_dw);
+        if avail_dw >= 44 {
+            let dx = art_x + bw + 8;
+            fill_rounded_rect_aa(canvas, dx, meta_y + 66, dw, 24, 12, th.pill_bg);
+            draw_rounded_border(canvas, dx, meta_y + 66, dw, 24, 12, th.border_subtle);
+            fonts.draw_text_centered_y(
+                canvas,
+                FontFace::JetBrainsMono,
+                10,
+                &dac_badge,
+                dx + 11,
+                meta_y + 66,
+                24,
+                if self.daemon.cx31993_detected || self.daemon.bit_perfect {
+                    th.accent_secondary
+                } else {
+                    th.text_muted
+                },
+            );
+        }
+
+        // Progress bar (3px) + timestamps
+        let pos_ms = self.smooth_pos_ms();
+        let bar_y = meta_y + 110;
+        draw_progress_bar(
+            canvas,
+            art_x,
+            bar_y,
+            340,
+            pos_ms,
+            self.daemon.duration_ms,
+            self.seeking_active,
+            &th,
+        );
+        fonts.draw_text(
+            canvas,
+            FontFace::JetBrainsMono,
+            12,
+            &format_ms(pos_ms),
+            art_x,
+            bar_y + 12,
+            th.text_muted,
+        );
+        let dur_s = format_ms(self.daemon.duration_ms);
+        let dur_w = fonts.measure_width(FontFace::JetBrainsMono, 12.0, &dur_s) as i32;
+        fonts.draw_text(
+            canvas,
+            FontFace::JetBrainsMono,
+            12,
+            &dur_s,
+            art_x + 340 - dur_w,
+            bar_y + 12,
+            th.text_muted,
+        );
+
+        // Transport controls
+        let ctrl_y = bar_y + 42;
+        let shuf_col = if self.daemon.shuffle {
+            th.accent
+        } else {
+            th.text_muted
+        };
+        draw_icon(canvas, icons, "shuffle", 24, art_x + 38, ctrl_y + 4, shuf_col);
+        draw_icon(canvas, icons, "prev", 24, art_x + 98, ctrl_y + 4, th.text_primary);
+        let pp = if self.daemon.is_playing { "pause" } else { "play" };
+        draw_icon(canvas, icons, pp, 32, art_x + 154, ctrl_y, th.text_primary);
+        draw_icon(canvas, icons, "next", 24, art_x + 218, ctrl_y + 4, th.text_primary);
+        let rep_icon = if self.daemon.repeat_mode == RepeatMode::One {
+            "repeat_one"
+        } else {
+            "repeat_all"
+        };
+        let rep_col = if self.daemon.repeat_mode == RepeatMode::Off {
+            th.text_muted
+        } else {
+            th.accent
+        };
+        draw_icon(canvas, icons, rep_icon, 24, art_x + 278, ctrl_y + 4, rep_col);
+
+        // Right Column (540px with clean right margin): Spicy Lyrics
+        let (x, y, w, h, font_px, subline_h, para_gap) = lyric_pane_layout(NowPlayingMode::SplitView);
+        self.render_spicy_lyrics_pane(canvas, fonts, x, y, w, h, font_px, subline_h, para_gap);
+    }
+
+    fn render_fullscreen_lyrics(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        icons: &mut IconSet<'a>,
+    ) {
+        let Some(tr) = self.current_track().cloned() else {
+            return;
+        };
+        let th = self.theme.colors();
+
+        // Frosted glass scrim over Gaussian-blurred backdrop_full
+        let scrim_a = self.lyrics_blur.scrim_alpha();
+        if scrim_a > 0 {
+            canvas.set_draw_color(Color::RGBA(th.bg_base.r, th.bg_base.g, th.bg_base.b, scrim_a));
+            let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+        }
+
+        // Top HUD (56px)
+        canvas.set_draw_color(Color::RGBA(th.rail_bg.r, th.rail_bg.g, th.rail_bg.b, 185));
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, 56));
+        canvas.set_draw_color(th.border_subtle);
+        let _ = canvas.fill_rect(Rect::new(0, 55, WIN_W as u32, 1));
+
+        if let Some(t36) = &self.cover.art_36 {
+            let _ = canvas.copy(t36, None, Some(Rect::new(28, 10, 36, 36)));
+        } else {
+            fill_rounded_rect_aa(canvas, 28, 10, 36, 36, 6, th.bg_card);
+            draw_icon(canvas, icons, "music_note", 24, 34, 16, th.text_muted);
+        }
+
+        // Dynamic right-to-left pill placement so badges never collide
+        let badge = format!(
+            "{}-BIT / {:.1}KHZ {}",
+            tr.bit_depth,
+            f64::from(tr.sample_rate) / 1000.0,
+            tr.codec
+        );
+        let bw = fonts.measure_width(FontFace::JetBrainsMono, 11.0, &badge) as i32 + 22;
+        let bx = WIN_W - bw - 28;
+        fill_rounded_rect_aa(canvas, bx, 16, bw, 24, 12, th.pill_bg);
+        draw_rounded_border(canvas, bx, 16, bw, 24, 12, th.border_subtle);
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::JetBrainsMono,
+            11,
+            &badge,
+            bx + 11,
+            16,
+            24,
+            th.text_muted,
+        );
+
+        let theme_pill = format!("Theme: {}", self.theme.label());
+        let tw = (fonts.measure_width(FontFace::InterSemiBold, 12.0, &theme_pill) as i32 + 24).max(110);
+        let tx = bx - tw - 10;
+        self.hud_theme_rect = Rect::new(tx, 15, tw as u32, 26);
+        fill_rounded_rect_aa(canvas, tx, 15, tw, 26, 13, th.pill_bg);
+        draw_rounded_border(canvas, tx, 15, tw, 26, 13, th.border_subtle);
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::InterSemiBold,
+            12,
+            &theme_pill,
+            tx + 12,
+            15,
+            26,
+            th.accent,
+        );
+
+        let blur_pill = format!("Blur: {}", self.lyrics_blur.label());
+        let blw = (fonts.measure_width(FontFace::InterSemiBold, 12.0, &blur_pill) as i32 + 24).max(88);
+        let blx = tx - blw - 10;
+        self.hud_blur_rect = Rect::new(blx, 15, blw as u32, 26);
+        fill_rounded_rect_aa(canvas, blx, 15, blw, 26, 13, th.pill_bg);
+        draw_rounded_border(canvas, blx, 15, blw, 26, 13, th.border_subtle);
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::InterSemiBold,
+            12,
+            &blur_pill,
+            blx + 12,
+            15,
+            26,
+            th.text_primary,
+        );
+
+        let title_max_w = (blx - 94).max(120) as u32;
+        let t_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 16, &tr.title, title_max_w);
+        fonts.draw_text(
+            canvas,
+            FontFace::InterSemiBold,
+            16,
+            &t_fit,
+            78,
+            10,
+            th.text_primary,
+        );
+        let a_fit = truncate_to_width(fonts, FontFace::InterRegular, 12, &tr.display_artist, title_max_w);
+        fonts.draw_text(
+            canvas,
+            FontFace::InterRegular,
+            12,
+            &a_fit,
+            78,
+            32,
+            th.text_muted,
+        );
+
+        // 3px progress bar along bottom edge of HUD
+        let pos_ms = self.smooth_pos_ms();
+        draw_progress_bar(
+            canvas,
+            0,
+            53,
+            WIN_W,
+            pos_ms,
+            self.daemon.duration_ms,
+            false,
+            &th,
+        );
+
+        // Fullscreen Spicy Lyrics (34px Bold, auto-wrapped clean)
+        let (x, y, w, h, font_px, subline_h, para_gap) =
+            lyric_pane_layout(NowPlayingMode::FullscreenLyrics);
+        self.render_spicy_lyrics_pane(canvas, fonts, x, y, w, h, font_px, subline_h, para_gap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_spicy_lyrics_pane(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        font_px: u16,
+        subline_h: i32,
+        para_gap: i32,
+    ) {
+        if self.lyrics.lines.is_empty() {
+            let th = self.theme.colors();
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                22,
+                "No synced lyrics (.ttml / .elrc / .lrc) found",
+                x,
+                y + h / 2 - 20,
+                th.text_dim,
+            );
+            return;
+        }
+
+        let pos_ms = self.lyrics_pos_ms();
+        canvas.set_clip_rect(Some(Rect::new(x, y, w as u32, h as u32)));
+        let active_idx = self.lyrics.active_line_index(pos_ms);
+        let center_y = y + h / 3;
+        let scroll_y = self.lyric_scroll.value.round() as i32;
+
+        let mut cursor_y = center_y - scroll_y;
+        let line_count = self.lyrics.lines.len().min(self.wrapped_lyrics.len());
+
+        for i in 0..line_count {
+            let is_backing = self.lyrics.lines[i].is_backing;
+            let is_active = active_idx == Some(i);
+            let dist = active_idx.map_or(i as i32, |a| (i as i32) - (a as i32));
+            let abs_dist = dist.abs();
+            let depth_alpha: u8 = match abs_dist {
+                0 => 110,
+                1 => 115,
+                2 => 82,
+                3 => 56,
+                _ => 36,
+            };
+
+            let sz = if is_backing {
+                font_px.saturating_sub(6)
+            } else {
+                font_px
+            };
+
+            let face = if is_active {
+                FontFace::InterBold
+            } else {
+                FontFace::InterSemiBold
+            };
+
+            let sub_count = self.wrapped_lyrics[i].len().max(1);
+            let block_h = (sub_count as i32) * subline_h + para_gap;
+
+            if cursor_y + block_h >= y - 40 && cursor_y <= y + h + 40 {
+                for sub_i in 0..self.wrapped_lyrics[i].len() {
+                    let sy = cursor_y + (sub_i as i32) * subline_h;
+                    let sub_text = &self.wrapped_lyrics[i][sub_i].text;
+                    if is_active {
+                        let sweep_px = if self.wrapped_lyrics[i][sub_i].words.is_empty() {
+                            fonts.measure_width(face, f32::from(sz), sub_text)
+                        } else {
+                            let mut prefix = String::with_capacity(sub_text.len());
+                            let mut px = 0_u32;
+                            for word in &self.wrapped_lyrics[i][sub_i].words {
+                                let before_w = if prefix.is_empty() {
+                                    0
+                                } else {
+                                    fonts.measure_width(face, f32::from(sz), prefix.trim_end())
+                                };
+                                prefix.push_str(&word.text);
+                                let after_w = fonts.measure_width(
+                                    face,
+                                    f32::from(sz),
+                                    prefix.trim_end(),
+                                );
+                                if pos_ms >= word.end_ms {
+                                    px = after_w;
+                                } else if pos_ms > word.start_ms {
+                                    let span = word.end_ms.saturating_sub(word.start_ms).max(1) as f32;
+                                    let frac = ((pos_ms - word.start_ms) as f32 / span).clamp(0.0, 1.0);
+                                    let delta = after_w.saturating_sub(before_w) as f32;
+                                    px = before_w + (delta * frac).round() as u32;
+                                    break;
+                                } else {
+                                    px = before_w;
+                                    break;
+                                }
+                            }
+                            px
+                        };
+                        fonts.draw_karaoke_sweep_line(
+                            canvas,
+                            face,
+                            sz,
+                            sub_text,
+                            x,
+                            sy,
+                            sweep_px,
+                            depth_alpha,
+                            255,
+                        );
+                    } else {
+                        let col = Color::RGBA(255, 255, 255, depth_alpha);
+                        fonts.draw_text(canvas, face, sz, sub_text, x, sy, col);
+                    }
+                }
+            }
+
+            cursor_y += block_h;
+        }
+
+        canvas.set_clip_rect(None);
+    }
+
+    fn render_cassette_mode(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        icons: &mut IconSet<'a>,
+    ) {
+        let Some(tr) = self.current_track().cloned() else {
+            return;
+        };
+
+        let th = self.theme.colors();
+        // Shell palette by audio quality
+        let (shell_col, accent_col, tape_label) = if tr.bit_depth > 16 || tr.sample_rate > 48000 {
+            (th.bg_elevated, ACCENT_AMBER, "TYPE IV · METAL HI-RES")
+        } else if tr.codec == "FLAC" || tr.codec == "WAV" || tr.codec == "ALAC" {
+            (th.bg_card, th.accent_secondary, "TYPE II · CHROME LOSSLESS")
+        } else {
+            (th.bg_card, th.text_primary, "TYPE I · NORMAL")
+        };
+
+        let cw = 540;
+        let ch = 336;
+        let cx = (WIN_W - cw) / 2;
+        let cy = 128;
+
+        // Cassette shell
+        fill_rounded_rect_aa(canvas, cx, cy, cw, ch, 18, shell_col);
+        draw_rounded_border(canvas, cx, cy, cw, ch, 18, th.border_subtle);
+        // Top label strip
+        fill_rounded_rect_aa(canvas, cx + 28, cy + 28, cw - 56, 86, 10, th.pill_bg);
+        canvas.set_draw_color(accent_col);
+        let _ = canvas.fill_rect(Rect::new(cx + 28, cy + 28, (cw - 56) as u32, 4));
+
+        fonts.draw_text(
+            canvas,
+            FontFace::JetBrainsMono,
+            11,
+            tape_label,
+            cx + 44,
+            cy + 44,
+            accent_col,
+        );
+        let title_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 20, &tr.title, (cw - 88) as u32);
+        fonts.draw_text(
+            canvas,
+            FontFace::InterSemiBold,
+            20,
+            &title_fit,
+            cx + 44,
+            cy + 68,
+            th.text_primary,
+        );
+
+        // Tape window
+        fill_rounded_rect_aa(canvas, cx + 88, cy + 146, cw - 176, 98, 12, th.bg_base);
+        draw_rounded_border(canvas, cx + 88, cy + 146, cw - 176, 98, 12, th.border_subtle);
+
+        // Rotating Left & Right Reels
+        let left_rx = cx + 160;
+        let right_rx = cx + cw - 160;
+        let reel_y = cy + 195;
+        draw_cassette_reel(canvas, left_rx, reel_y, 34, self.cassette_angle, accent_col, th.bg_base);
+        draw_cassette_reel(canvas, right_rx, reel_y, 34, self.cassette_angle, accent_col, th.bg_base);
+
+        // Bottom trapezoid bridge
+        fill_rounded_rect_aa(canvas, cx + 130, cy + 276, cw - 260, 44, 8, th.bg_base);
+
+        // Track metadata & progress below cassette
+        let art_fit = truncate_to_width(fonts, FontFace::InterRegular, 16, &tr.display_artist, 310);
+        fonts.draw_text(
+            canvas,
+            FontFace::InterRegular,
+            16,
+            &art_fit,
+            cx + 28,
+            cy + ch + 32,
+            th.text_muted,
+        );
+
+        let badge = format!(
+            "{}-BIT / {:.1}KHZ {}",
+            tr.bit_depth,
+            f64::from(tr.sample_rate) / 1000.0,
+            tr.codec
+        );
+        let bw = fonts.measure_width(FontFace::JetBrainsMono, 12.0, &badge) as i32;
+        fonts.draw_text(
+            canvas,
+            FontFace::JetBrainsMono,
+            12,
+            &badge,
+            cx + cw - 28 - bw,
+            cy + ch + 35,
+            accent_col,
+        );
+
+        let pos_ms = self.smooth_pos_ms();
+        draw_progress_bar(
+            canvas,
+            cx + 28,
+            cy + ch + 70,
+            cw - 56,
+            pos_ms,
+            self.daemon.duration_ms,
+            self.seeking_active,
+            &th,
+        );
+        let pp = if self.daemon.is_playing { "pause" } else { "play" };
+        draw_icon(canvas, icons, pp, 24, WIN_W / 2 - 12, cy + ch + 90, th.text_primary);
+    }
+
+    fn render_settings_modal(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        tab: usize,
+        row: usize,
+    ) {
+        let th = self.theme.colors();
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 170));
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+        let mx = 132;
+        let my = 92;
+        let mw = 760;
+        let mh = 560;
+        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 18, th.bg_elevated);
+        draw_rounded_border(canvas, mx, my, mw, mh, 18, th.border_subtle);
+
+        // Left category rail (Liner Settings style)
+        fill_rounded_rect_aa(canvas, mx + 2, my + 2, 196, mh - 4, 16, th.rail_bg);
+        canvas.set_draw_color(th.border_subtle);
+        let _ = canvas.fill_rect(Rect::new(mx + 198, my + 12, 1, (mh - 24) as u32));
+
+        fonts.draw_text(
+            canvas,
+            FontFace::InterBold,
+            22,
+            "Settings",
+            mx + 24,
+            my + 26,
+            th.text_primary,
+        );
+        fonts.draw_text(
+            canvas,
+            FontFace::JetBrainsMono,
+            10,
+            "L1 / R1 SWITCH TAB",
+            mx + 24,
+            my + 58,
+            th.text_dim,
+        );
+
+        let cur_tab = SettingsTab::ALL[tab.min(SettingsTab::ALL.len() - 1)];
+        for (i, st_tab) in SettingsTab::ALL.iter().enumerate() {
+            let ty = my + 96 + i as i32 * 48;
+            let active = i == tab;
+            if active {
+                fill_rounded_rect_aa(canvas, mx + 14, ty, 170, 38, 10, th.bg_card);
+                draw_rounded_border(canvas, mx + 14, ty, 170, 38, 10, th.border_subtle);
+                fill_rounded_rect_aa(canvas, mx + 14, ty + 9, 3, 20, 1, th.accent);
+            }
+            fonts.draw_text_centered_y(
+                canvas,
+                FontFace::InterSemiBold,
+                14,
+                st_tab.label(),
+                mx + 28,
+                ty,
+                38,
+                if active { th.text_primary } else { th.text_muted },
+            );
+        }
+
+        // Right column header & live status card
+        let rx = mx + 220;
+        let rw = mw - 244;
+        fonts.draw_text(
+            canvas,
+            FontFace::InterBold,
+            22,
+            cur_tab.label(),
+            rx,
+            my + 26,
+            th.text_primary,
+        );
+
+        let subtitle = match cur_tab {
+            SettingsTab::AudioDac => {
+                if self.daemon.cx31993_detected {
+                    format!(
+                        "Detected: {} ({:.1} kHz)",
+                        self.daemon.active_dac_name,
+                        f64::from(self.daemon.active_sample_rate) / 1000.0
+                    )
+                } else if self.daemon.active_dac_name.is_empty() {
+                    "Output: System Default / 3.5mm".to_string()
+                } else {
+                    format!(
+                        "Active: {} ({:.1} kHz)",
+                        self.daemon.active_dac_name,
+                        f64::from(self.daemon.active_sample_rate) / 1000.0
+                    )
+                }
+            }
+            SettingsTab::Appearance => "Customize Liner-inspired theme & background blur".to_string(),
+            SettingsTab::Lyrics => "Supports .ttml, .elrc, .lrc & embedded lyrics".to_string(),
+            SettingsTab::PowerCool => "Thermal & battery optimizations for TrimUI Brick Pro".to_string(),
+            SettingsTab::Controls => "TrimUI Brick Pro raw button map & live input check".to_string(),
+        };
+
+        fill_rounded_rect_aa(canvas, rx, my + 74, rw, 44, 10, th.bg_card);
+        draw_rounded_border(canvas, rx, my + 74, rw, 44, 10, th.border_subtle);
+        let sub_col = if cur_tab == SettingsTab::AudioDac && self.daemon.cx31993_detected {
+            th.accent_secondary
+        } else {
+            th.text_muted
+        };
+        let sub_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 13, &subtitle, (rw - 28) as u32);
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::InterSemiBold,
+            13,
+            &sub_fit,
+            rx + 14,
+            my + 74,
+            44,
+            sub_col,
+        );
+
+        // Settings rows
+        let rows_data: Vec<(&str, &str, String, Option<bool>)> = match cur_tab {
+            SettingsTab::AudioDac => vec![
+                (
+                    "Audio Output Device",
+                    "Prefer USB DAC (CX31993) or 3.5mm jack",
+                    self.daemon.output_mode.label().to_string(),
+                    None,
+                ),
+                (
+                    "Bottom USB-C DAC Host",
+                    "Enable OTG host for USB-C DACs (restores charging on exit)",
+                    String::new(),
+                    Some(self.daemon.usb_dac_host),
+                ),
+                (
+                    "Clean DAC / Bit-Perfect",
+                    "Unity gain 1.0, bypass DSP/EQ/ReplayGain, zero-fill flush",
+                    String::new(),
+                    Some(self.daemon.bit_perfect),
+                ),
+                (
+                    "ReplayGain",
+                    "Normalize loudness across tracks/albums",
+                    self.daemon.replay_gain_mode.label().to_string(),
+                    None,
+                ),
+                (
+                    "Reset / Clean Audio DAC",
+                    "Restart ALSA stream, route Speaker/HP & flush buffer (F2)",
+                    "Reset Now".to_string(),
+                    None,
+                ),
+            ],
+            SettingsTab::Appearance => vec![
+                (
+                    "Color Theme",
+                    "Violet, Dark AMOLED, Frutiger Aero, Aurora, Retro",
+                    self.theme.label().to_string(),
+                    None,
+                ),
+                (
+                    "Fullscreen Lyrics Blur",
+                    "Gaussian blur depth behind synced lyrics",
+                    self.lyrics_blur.label().to_string(),
+                    None,
+                ),
+                (
+                    "Rescan Music Library",
+                    "Scan SD card / music folder for new songs & lyrics",
+                    format!("{} tracks", self.tracks.len()),
+                    None,
+                ),
+            ],
+            SettingsTab::Lyrics => vec![
+                (
+                    "Lyrics Timing Offset",
+                    "Shift synced lyrics ahead or behind playback",
+                    format!("{:+} ms", self.lyrics_offset_ms),
+                    None,
+                ),
+                (
+                    "Lyrics Screen Layout",
+                    "Split art + lyrics or edge-to-edge Fullscreen",
+                    if self.np_mode == NowPlayingMode::FullscreenLyrics {
+                        "Fullscreen".to_string()
+                    } else {
+                        "Split View".to_string()
+                    },
+                    None,
+                ),
+            ],
+            SettingsTab::PowerCool => vec![
+                (
+                    "Eco / Cool Mode",
+                    "30fps UI & low CPU/GPU heat during playback",
+                    String::new(),
+                    Some(self.eco_mode),
+                ),
+                (
+                    "Auto Screen Off",
+                    "Blank display backlight while music keeps playing",
+                    if self.auto_screen_off_secs == 0 {
+                        "Never".to_string()
+                    } else {
+                        format!("{}s", self.auto_screen_off_secs)
+                    },
+                    None,
+                ),
+                (
+                    "Sleep Timer",
+                    "Gentle 5s fade-out and pause when timer expires",
+                    self.daemon
+                        .sleep_remaining_secs
+                        .map_or_else(|| "Off".to_string(), |s| format!("{}m", (s + 59) / 60)),
+                    None,
+                ),
+                (
+                    "Screen Off Now",
+                    "Turn off display backlight while audio continues playing",
+                    "Blank".to_string(),
+                    None,
+                ),
+            ],
+            SettingsTab::Controls => vec![
+                (
+                    "Gamepad Button Layout",
+                    "TrimUI Brick Pro raw hardware or PC/Xbox swap",
+                    self.input_layout.label().to_string(),
+                    None,
+                ),
+                (
+                    "Button Diagnostic (Live)",
+                    &self.input_diag,
+                    "Ready".to_string(),
+                    None,
+                ),
+            ],
+        };
+
+        for (i, (title, desc, val, toggle_opt)) in rows_data.iter().enumerate() {
+            let ry = my + 148 + i as i32 * 56;
+            let sel = i == row;
+            fill_rounded_rect_aa(
+                canvas,
+                rx,
+                ry,
+                rw,
+                48,
+                10,
+                if sel { th.bg_card } else { th.pill_bg },
+            );
+            draw_rounded_border(
+                canvas,
+                rx,
+                ry,
+                rw,
+                48,
+                10,
+                if sel { th.accent } else { th.border_subtle },
+            );
+
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                14,
+                title,
+                rx + 14,
+                ry + 7,
+                if sel { th.text_primary } else { th.text_muted },
+            );
+            let desc_fit = truncate_to_width(fonts, FontFace::InterRegular, 11, desc, (rw - 190) as u32);
+            fonts.draw_text(
+                canvas,
+                FontFace::InterRegular,
+                11,
+                &desc_fit,
+                rx + 14,
+                ry + 27,
+                th.text_dim,
+            );
+
+            if let Some(on) = toggle_opt {
+                // Liner-style pill toggle switch
+                let sw = 44;
+                let sh = 24;
+                let sx = rx + rw - sw - 14;
+                let sy = ry + 12;
+                fill_rounded_rect_aa(
+                    canvas,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    12,
+                    if *on { th.accent } else { th.track_bg },
+                );
+                let knob_x = if *on { sx + sw - 21 } else { sx + 3 };
+                fill_rounded_rect_aa(canvas, knob_x, sy + 3, 18, 18, 9, th.text_primary);
+            } else {
+                let vw = fonts.measure_width(FontFace::JetBrainsMono, 12.0, val) as i32;
+                fonts.draw_text_centered_y(
+                    canvas,
+                    FontFace::JetBrainsMono,
+                    12,
+                    val,
+                    rx + rw - vw - 16,
+                    ry,
+                    48,
+                    if sel { th.accent } else { th.text_primary },
+                );
+            }
+        }
+    }
+
+    fn render_theme_modal(&mut self, canvas: &mut Canvas<Window>, fonts: &mut FontEngine<'a>, row: usize) {
+        let th = self.theme.colors();
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 160));
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+        let mx = 262;
+        let my = 130;
+        let mw = 500;
+        let mh = 440;
+        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 16, th.bg_elevated);
+        draw_rounded_border(canvas, mx, my, mw, mh, 16, th.border_subtle);
+
+        fonts.draw_text(
+            canvas,
+            FontFace::InterBold,
+            24,
+            "Theme & Lyrics Blur",
+            mx + 28,
+            my + 22,
+            th.text_primary,
+        );
+        fonts.draw_text(
+            canvas,
+            FontFace::InterRegular,
+            13,
+            "Click or use D-Pad to preview and apply",
+            mx + 28,
+            my + 52,
+            th.text_muted,
+        );
+
+        for (i, t) in ThemeId::ALL.iter().enumerate() {
+            let ry = my + 82 + i as i32 * 52;
+            let sel = i == row;
+            let active = *t == self.theme;
+            if sel {
+                fill_rounded_rect_aa(canvas, mx + 20, ry, mw - 40, 44, 10, th.bg_card);
+                draw_rounded_border(canvas, mx + 20, ry, mw - 40, 44, 10, th.border_subtle);
+            }
+            let tc = t.colors();
+            fill_rounded_rect_aa(canvas, mx + 34, ry + 11, 22, 22, 6, tc.bg_base);
+            draw_rounded_border(canvas, mx + 34, ry + 11, 22, 22, 6, th.border_subtle);
+            fill_rounded_rect_aa(canvas, mx + 62, ry + 11, 22, 22, 6, tc.accent);
+            fill_rounded_rect_aa(canvas, mx + 90, ry + 11, 22, 22, 6, tc.accent_secondary);
+
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                16,
+                t.label(),
+                mx + 128,
+                ry + 12,
+                if sel || active { th.text_primary } else { th.text_muted },
+            );
+            if active {
+                fonts.draw_text(
+                    canvas,
+                    FontFace::JetBrainsMono,
+                    12,
+                    "ACTIVE",
+                    mx + mw - 92,
+                    ry + 14,
+                    th.accent,
+                );
+            }
+        }
+
+        let blur_ry = my + 82 + 5 * 52;
+        let blur_sel = row == 5;
+        if blur_sel {
+            fill_rounded_rect_aa(canvas, mx + 20, blur_ry, mw - 40, 44, 10, th.bg_card);
+            draw_rounded_border(canvas, mx + 20, blur_ry, mw - 40, 44, 10, th.border_subtle);
+        }
+        fonts.draw_text(
+            canvas,
+            FontFace::InterSemiBold,
+            16,
+            "Fullscreen Lyrics Blur",
+            mx + 34,
+            blur_ry + 12,
+            if blur_sel { th.text_primary } else { th.text_muted },
+        );
+        fonts.draw_text(
+            canvas,
+            FontFace::JetBrainsMono,
+            14,
+            self.lyrics_blur.label(),
+            mx + mw - 110,
+            blur_ry + 13,
+            th.accent,
+        );
+    }
+
+    fn render_eq_modal(&mut self, canvas: &mut Canvas<Window>, fonts: &mut FontEngine<'a>, row: usize) {
+        let th = self.theme.colors();
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 165));
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+        let mx = 172;
+        let my = 54;
+        let mw = 680;
+        let mh = 616;
+        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 16, th.bg_elevated);
+        draw_rounded_border(canvas, mx, my, mw, mh, 16, th.border_subtle);
+
+        fonts.draw_text(
+            canvas,
+            FontFace::InterBold,
+            24,
+            "Equalizer, DSP & Theme",
+            mx + 32,
+            my + 22,
+            th.text_primary,
+        );
+        fonts.draw_text(
+            canvas,
+            FontFace::InterRegular,
+            13,
+            "5-Band Biquad IIR · ReplayGain · Appearance & Lyrics Blur",
+            mx + 32,
+            my + 52,
+            th.text_muted,
+        );
+
+        let labels = [
+            ("EQ Preset", self.daemon.eq_preset.label().to_string()),
+            ("60 Hz (Sub-Bass)", format!("{:+.1} dB", self.daemon.eq_gains_db[0])),
+            ("230 Hz (Warmth)", format!("{:+.1} dB", self.daemon.eq_gains_db[1])),
+            ("910 Hz (Mid)", format!("{:+.1} dB", self.daemon.eq_gains_db[2])),
+            ("3.6 kHz (Presence)", format!("{:+.1} dB", self.daemon.eq_gains_db[3])),
+            ("14 kHz (Air)", format!("{:+.1} dB", self.daemon.eq_gains_db[4])),
+            ("L/R Balance", format!("{:+.0}%", self.daemon.balance * 100.0)),
+            ("Preamp", format!("{:+.1} dB", self.daemon.preamp_db)),
+            ("Crossfade", format!("{}s", self.daemon.crossfade_secs)),
+            (
+                "Sleep Timer",
+                self.daemon
+                    .sleep_remaining_secs
+                    .map_or_else(|| "Off".to_string(), |s| format!("{}m", (s + 59) / 60)),
+            ),
+            ("Theme", self.theme.label().to_string()),
+            ("Fullscreen Lyrics Blur", self.lyrics_blur.label().to_string()),
+        ];
+
+        for (i, (lbl, val)) in labels.iter().enumerate() {
+            let ry = my + 86 + i as i32 * 41;
+            let sel = i == row;
+            if sel {
+                fill_rounded_rect_aa(canvas, mx + 24, ry, mw - 48, 36, 10, th.bg_card);
+                draw_rounded_border(canvas, mx + 24, ry, mw - 48, 36, 10, th.border_subtle);
+            }
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                15,
+                lbl,
+                mx + 40,
+                ry + 8,
+                if sel { th.text_primary } else { th.text_muted },
+            );
+            fonts.draw_text(
+                canvas,
+                FontFace::JetBrainsMono,
+                14,
+                val,
+                mx + mw - 180,
+                ry + 9,
+                if sel { th.accent } else { th.text_primary },
+            );
+        }
+    }
+
+    fn render_context_modal(&mut self, canvas: &mut Canvas<Window>, fonts: &mut FontEngine<'a>, row: usize) {
+        let th = self.theme.colors();
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 155));
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+        let mx = 292;
+        let my = 160;
+        let mw = 440;
+        let mh = 396;
+        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 16, th.bg_elevated);
+        draw_rounded_border(canvas, mx, my, mw, mh, 16, th.border_subtle);
+        fonts.draw_text(canvas, FontFace::InterBold, 20, "Track & Theme Options", mx + 28, my + 22, th.text_primary);
+
+        let is_fav = self.current_track().is_some_and(|t| t.is_favorite);
+        let items = [
+            if is_fav { "Remove from Favorites" } else { "Add to Favorites" },
+            "Jump to Album",
+            "Jump to Artist",
+            &format!("Cycle Repeat ({})", self.daemon.repeat_mode.label()),
+            "Rescan Music Library",
+            &format!("Theme: {}  ◀ ▶", self.theme.label()),
+            &format!("Lyrics Blur: {}  ◀ ▶", self.lyrics_blur.label()),
+        ];
+
+        for (i, item) in items.iter().enumerate() {
+            let ry = my + 66 + i as i32 * 44;
+            let sel = i == row;
+            if sel {
+                fill_rounded_rect_aa(canvas, mx + 20, ry, mw - 40, 38, 10, th.bg_card);
+                draw_rounded_border(canvas, mx + 20, ry, mw - 40, 38, 10, th.border_subtle);
+            }
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                15,
+                item,
+                mx + 36,
+                ry + 9,
+                if sel { th.accent } else { th.text_primary },
+            );
+        }
+    }
+
+    fn render_sort_search_modal(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        mode_search: bool,
+        kbd_row: usize,
+        kbd_col: usize,
+    ) {
+        let th = self.theme.colors();
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 165));
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+        let mx = 192;
+        let my = 150;
+        let mw = 640;
+        let mh = 430;
+        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 16, th.bg_elevated);
+        draw_rounded_border(canvas, mx, my, mw, mh, 16, th.border_subtle);
+
+        fonts.draw_text(
+            canvas,
+            FontFace::InterBold,
+            22,
+            if mode_search { "Search Library (L1/R1: Sort)" } else { "Sort Library (L1/R1: Search)" },
+            mx + 28,
+            my + 24,
+            th.text_primary,
+        );
+
+        // Search input box
+        fill_rounded_rect_aa(canvas, mx + 28, my + 68, mw - 56, 44, 10, th.bg_card);
+        draw_rounded_border(canvas, mx + 28, my + 68, mw - 56, 44, 10, th.border_subtle);
+        let q_disp = if self.search_query.is_empty() {
+            "Type with D-pad virtual keyboard...".to_string()
+        } else {
+            self.search_query.clone()
+        };
+        fonts.draw_text(
+            canvas,
+            FontFace::InterSemiBold,
+            16,
+            &q_disp,
+            mx + 44,
+            my + 80,
+            if self.search_query.is_empty() { th.text_dim } else { th.text_primary },
+        );
+
+        if mode_search {
+            for (r, row_str) in KBD_ROWS.iter().enumerate() {
+                for (c, ch) in row_str.chars().enumerate() {
+                    let kx = mx + 44 + c as i32 * 56;
+                    let ky = my + 136 + r as i32 * 56;
+                    let sel = r == kbd_row && c == kbd_col;
+                    fill_rounded_rect_aa(
+                        canvas,
+                        kx,
+                        ky,
+                        48,
+                        48,
+                        10,
+                        if sel { th.accent } else { th.bg_card },
+                    );
+                    if !sel {
+                        draw_rounded_border(canvas, kx, ky, 48, 48, 10, th.border_subtle);
+                    }
+                    let s = match ch {
+                        '_' => "SPC".to_string(),
+                        '<' => "DEL".to_string(),
+                        '-' => "CLR".to_string(),
+                        other => other.to_string(),
+                    };
+                    let sw = fonts.measure_width(FontFace::JetBrainsMono, 14.0, &s) as i32;
+                    fonts.draw_text(
+                        canvas,
+                        FontFace::JetBrainsMono,
+                        14,
+                        &s,
+                        kx + (48 - sw) / 2,
+                        ky + 15,
+                        if sel { th.bg_base } else { th.text_primary },
+                    );
+                }
+            }
+        } else {
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                18,
+                &format!("Current Sort: {}", self.sort_order.label()),
+                mx + 28,
+                my + 156,
+                th.accent,
+            );
+            fonts.draw_text(
+                canvas,
+                FontFace::InterRegular,
+                14,
+                "Press Left / Right / A(Z) to cycle sort order. Press L1/R1 (Q/E) to search.",
+                mx + 28,
+                my + 196,
+                th.text_muted,
+            );
+        }
+    }
+
+    fn render_keycap_hint_bar(&mut self, canvas: &mut Canvas<Window>, fonts: &mut FontEngine<'a>) {
+        let th = self.theme.colors();
+        let idle = self.last_input_at.elapsed().as_secs_f32();
+        let alpha: u8 = if idle > 3.0 { 48 } else { 132 };
+        let col = Color::RGBA(th.text_primary.r, th.text_primary.g, th.text_primary.b, alpha);
+
+        let hints = match (&self.overlay, self.screen) {
+            (OverlayModal::None, Screen::Library) => {
+                "[←] Sidebar   [A/Z] Select   [L1/R1 Q/E] Tab   [SELECT] Sort/Search   [F1] EQ   [START] Background"
+            }
+            (OverlayModal::None, Screen::NowPlaying) => {
+                "[A/Z] Play/Pause   [Y/V] Switch View   [L/R] Seek   [X/C] Menu   [F1] EQ   [F2] Clean DAC"
+            }
+            _ => "[D-Pad] Navigate/Adjust   [A/Z] Confirm   [B/X] Close",
+        };
+        fonts.draw_text(canvas, FontFace::InterRegular, 12, hints, 28, WIN_H - 26, col);
+    }
+}
+
+fn draw_icon(
+    canvas: &mut Canvas<Window>,
+    icons: &mut IconSet<'_>,
+    name: &str,
+    size: u32,
+    x: i32,
+    y: i32,
+    color: Color,
+) {
+    let map = if size >= 32 {
+        &mut icons.icons_32
+    } else {
+        &mut icons.icons_24
+    };
+    if let Some(tex) = map.get_mut(name) {
+        tex.set_color_mod(color.r, color.g, color.b);
+        tex.set_alpha_mod(color.a);
+        let _ = canvas.copy(tex, None, Some(Rect::new(x, y, size, size)));
+    }
+}
+
+fn draw_progress_bar(
+    canvas: &mut Canvas<Window>,
+    x: i32,
+    y: i32,
+    w: i32,
+    pos_ms: u64,
+    dur_ms: u64,
+    show_thumb: bool,
+    th: &ThemeColors,
+) {
+    canvas.set_draw_color(th.track_bg);
+    let _ = canvas.fill_rect(Rect::new(x, y, w as u32, 3));
+    let frac = if dur_ms > 0 {
+        (pos_ms as f64 / dur_ms as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fill_w = ((f64::from(w) * frac).round() as i32).max(0);
+    if fill_w > 0 {
+        canvas.set_draw_color(th.text_primary);
+        let _ = canvas.fill_rect(Rect::new(x, y, fill_w as u32, 3));
+    }
+    if show_thumb {
+        fill_rounded_rect_aa(canvas, x + fill_w - 5, y - 4, 10, 11, 5, th.accent);
+    }
+}
+
+fn draw_cassette_reel(
+    canvas: &mut Canvas<Window>,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    angle: f64,
+    color: Color,
+    hub_col: Color,
+) {
+    canvas.set_draw_color(color);
+    for spoke in 0..6 {
+        let a = angle + f64::from(spoke) * (PI / 3.0);
+        let x2 = cx + (f64::from(radius) * a.cos()).round() as i32;
+        let y2 = cy + (f64::from(radius) * a.sin()).round() as i32;
+        let _ = canvas.draw_line((cx, cy), (x2, y2));
+    }
+    fill_rounded_rect_aa(canvas, cx - 10, cy - 10, 20, 20, 10, hub_col);
+}
+
+const fn lyric_pane_layout(mode: NowPlayingMode) -> (i32, i32, i32, i32, u16, i32, i32) {
+    match mode {
+        NowPlayingMode::FullscreenLyrics => (96, 86, WIN_W - 192, 620, 34, 48, 26),
+        NowPlayingMode::SplitView | NowPlayingMode::Cassette => (432, 76, 540, 620, 26, 38, 20),
+    }
+}
+
+struct WrappedSubLine {
+    text: String,
+    words: Vec<LyricWord>,
+}
+
+fn wrap_lyric_line(
+    fonts: &FontEngine<'_>,
+    face: FontFace,
+    size_px: u16,
+    line: &LyricLine,
+    max_width: u32,
+) -> Vec<WrappedSubLine> {
+    if line.words.is_empty() {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for w in line.text.split_whitespace() {
+            let candidate = if cur.is_empty() {
+                w.to_string()
+            } else {
+                format!("{cur} {w}")
+            };
+            if !cur.is_empty() && fonts.measure_width(face, f32::from(size_px), &candidate) > max_width {
+                out.push(WrappedSubLine {
+                    text: cur,
+                    words: Vec::new(),
+                });
+                cur = w.to_string();
+            } else {
+                cur = candidate;
+            }
+        }
+        if !cur.is_empty() || out.is_empty() {
+            out.push(WrappedSubLine {
+                text: if cur.is_empty() { line.text.clone() } else { cur },
+                words: Vec::new(),
+            });
+        }
+        return out;
+    }
+
+    let mut out: Vec<WrappedSubLine> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_words: Vec<LyricWord> = Vec::new();
+
+    for word in &line.words {
+        let mut candidate = cur_text.clone();
+        candidate.push_str(&word.text);
+        let cand_w = fonts.measure_width(face, f32::from(size_px), candidate.trim_end());
+        if !cur_words.is_empty() && cand_w > max_width {
+            out.push(WrappedSubLine {
+                text: cur_text.trim_end().to_string(),
+                words: std::mem::take(&mut cur_words),
+            });
+            cur_text.clear();
+        }
+        cur_text.push_str(&word.text);
+        cur_words.push(word.clone());
+    }
+
+    if !cur_words.is_empty() || out.is_empty() {
+        out.push(WrappedSubLine {
+            text: cur_text.trim_end().to_string(),
+            words: cur_words,
+        });
+    }
+
+    out
+}
+
+fn format_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins}:{secs:02}")
+}
+
+fn truncate_to_width(
+    fonts: &FontEngine<'_>,
+    face: FontFace,
+    size_px: u16,
+    s: &str,
+    max_width: u32,
+) -> String {
+    let sz = f32::from(size_px);
+    if fonts.measure_width(face, sz, s) <= max_width {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut lo = 0_usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if fonts.measure_width(face, sz, &cand) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        let mut out: String = chars[..lo].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+fn sort_tracks(list: &mut [&TrackMeta], order: SortOrder) {
+    match order {
+        SortOrder::Alpha => list.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+        SortOrder::Year => list.sort_by(|a, b| b.year.cmp(&a.year)),
+        SortOrder::Artist => {
+            list.sort_by(|a, b| a.display_artist.to_lowercase().cmp(&b.display_artist.to_lowercase()));
+        }
+        SortOrder::HiResFirst => list.sort_by(|a, b| b.is_hires.cmp(&a.is_hires).then(a.title.cmp(&b.title))),
+        SortOrder::PlayCount => list.sort_by(|a, b| b.play_count.cmp(&a.play_count)),
+        SortOrder::RecentlyAdded => list.sort_by(|a, b| b.added_ts.cmp(&a.added_ts)),
+    }
+}
+
+fn matches_query(t: &TrackMeta, folded_q: &str) -> bool {
+    if folded_q.is_empty() {
+        return true;
+    }
+    fold_vietnamese(&t.title).contains(folded_q)
+        || fold_vietnamese(&t.display_artist).contains(folded_q)
+        || fold_vietnamese(&t.album).contains(folded_q)
+}
+
+fn fold_vietnamese(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ'
+            | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'Á' | 'À' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ắ' | 'Ằ' | 'Ẳ'
+            | 'Ẵ' | 'Ặ' | 'Â' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' => 'a',
+            'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' | 'É' | 'È'
+            | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'e',
+            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' | 'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' => 'i',
+            'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ'
+            | 'ờ' | 'ở' | 'ỡ' | 'ợ' | 'Ó' | 'Ò' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ố' | 'Ồ' | 'Ổ'
+            | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => 'o',
+            'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'Ú' | 'Ù'
+            | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'u',
+            'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' | 'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'y',
+            'đ' | 'Đ' => 'd',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn folder_group_label(track_path: &str) -> String {
+    let Some(parent) = std::path::Path::new(track_path).parent() else {
+        return "Music".to_string();
+    };
+    let comps: Vec<String> = parent
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+        .filter(|s| !s.is_empty() && s != "." && s != "/")
+        .collect();
+
+    if let Some(pos) = comps.iter().rposition(|c| {
+        matches!(
+            c.to_ascii_lowercase().as_str(),
+            "music" | "musics" | "media" | "audio" | "songs" | "nhac"
+        )
+    }) {
+        let rel = &comps[pos + 1..];
+        if !rel.is_empty() {
+            return rel.join(" / ");
+        }
+    }
+
+    parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| "Music".to_string(), str::to_string)
+}

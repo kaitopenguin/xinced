@@ -1,0 +1,22 @@
+HUONG DAN CAI DAT XINCED LEN TRIMUI BRICK PRO
+=============================================
+
+1. Chep toan bo thu muc `Xinced` nay vao the nho SD cua may TrimUI Brick Pro theo duong dan:
+   /mnt/SDCARD/Apps/Xinced/
+   (Tren Windows khi cam the nho, thuong la o dia <SD_CARD>:\Apps\Xinced\)
+
+2. Chep nhac (.flac, .wav, .alac, .m4a, .mp3, .ogg, .opus) va file lyrics (.ttml / .lrc cung ten bai hat) vao thu muc:
+   /mnt/SDCARD/Music/
+   (<SD_CARD>:\Music\)
+
+3. Dam bao trong `/mnt/SDCARD/Apps/Xinced/` co du:
+   - launch.sh
+   - config.json
+   - xincedd      (Audio daemon ARM64)
+   - xinced-ui    (Giao dien SDL2 1024x768 ARM64)
+   - assets/      (Icon + Font Inter & JetBrains Mono)
+
+4. Cam the nho vao TrimUI Brick Pro -> vao muc Apps -> mo Xinced.
+   - Bam X (Menu) -> Rescan Music Library neu moi chep nhac lan dau.
+   - Bam START de thoat giao dien ma van giu nhac phat nen.
+   - Bam SELECT + START de tat han nhac va thoat hoan toan.
