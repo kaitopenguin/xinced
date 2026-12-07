@@ -199,6 +199,184 @@ impl ReplayGainMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PlaybackMixMode {
+    #[default]
+    BitPerfectExclusive,
+    SharedGameMix,
+}
+
+impl PlaybackMixMode {
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::BitPerfectExclusive => Self::SharedGameMix,
+            Self::SharedGameMix => Self::BitPerfectExclusive,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BitPerfectExclusive => "Bit-Perfect Exclusive",
+            Self::SharedGameMix => "Shared Game-Mix (dmix)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CrossfeedLevel {
+    #[default]
+    Off,
+    Subtle,
+    Medium,
+    Natural,
+}
+
+impl CrossfeedLevel {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Subtle,
+            Self::Subtle => Self::Medium,
+            Self::Medium => Self::Natural,
+            Self::Natural => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::Natural,
+            Self::Subtle => Self::Off,
+            Self::Medium => Self::Subtle,
+            Self::Natural => Self::Medium,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Subtle => "Subtle",
+            Self::Medium => "Medium",
+            Self::Natural => "Natural",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GainMode {
+    LowIem,
+    #[default]
+    Normal,
+    HighHeadphone,
+}
+
+impl GainMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::LowIem => Self::Normal,
+            Self::Normal => Self::HighHeadphone,
+            Self::HighHeadphone => Self::LowIem,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::LowIem => Self::HighHeadphone,
+            Self::Normal => Self::LowIem,
+            Self::HighHeadphone => Self::Normal,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LowIem => "Low (Sensitive IEM)",
+            Self::Normal => "Normal",
+            Self::HighHeadphone => "High (High-Z)",
+        }
+    }
+
+    #[must_use]
+    pub const fn gain_db(self) -> f64 {
+        match self {
+            Self::LowIem => -6.0,
+            Self::Normal => 0.0,
+            Self::HighHeadphone => 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AudioLabSignal {
+    #[default]
+    Off,
+    PinkNoise,
+    WhiteNoise,
+    SineSweep,
+    ChannelLeft,
+    ChannelRight,
+    PhaseInPhase,
+    PhaseOutOfPhase,
+}
+
+impl AudioLabSignal {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::PinkNoise,
+            Self::PinkNoise => Self::WhiteNoise,
+            Self::WhiteNoise => Self::SineSweep,
+            Self::SineSweep => Self::ChannelLeft,
+            Self::ChannelLeft => Self::ChannelRight,
+            Self::ChannelRight => Self::PhaseInPhase,
+            Self::PhaseInPhase => Self::PhaseOutOfPhase,
+            Self::PhaseOutOfPhase => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Off => Self::PhaseOutOfPhase,
+            Self::PinkNoise => Self::Off,
+            Self::WhiteNoise => Self::PinkNoise,
+            Self::SineSweep => Self::WhiteNoise,
+            Self::ChannelLeft => Self::SineSweep,
+            Self::ChannelRight => Self::ChannelLeft,
+            Self::PhaseInPhase => Self::ChannelRight,
+            Self::PhaseOutOfPhase => Self::PhaseInPhase,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::PinkNoise => "Pink Noise",
+            Self::WhiteNoise => "White Noise",
+            Self::SineSweep => "20Hz-20kHz Sweep",
+            Self::ChannelLeft => "Left Channel",
+            Self::ChannelRight => "Right Channel",
+            Self::PhaseInPhase => "Phase: In-Phase",
+            Self::PhaseOutOfPhase => "Phase: Out-of-Phase",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SignalPathInfo {
+    pub source_desc: String,
+    pub dsp_desc: String,
+    pub output_desc: String,
+    pub is_bit_perfect: bool,
+    pub is_dsd_dop: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackMeta {
     pub id: u32,
@@ -263,6 +441,32 @@ pub struct DaemonState {
     #[serde(default)]
     pub headphones_plugged: bool,
     pub replay_gain_mode: ReplayGainMode,
+    #[serde(default)]
+    pub mix_mode: PlaybackMixMode,
+    #[serde(default)]
+    pub crossfeed: CrossfeedLevel,
+    #[serde(default)]
+    pub gain_mode: GainMode,
+    #[serde(default)]
+    pub autoeq_profiles: Vec<String>,
+    #[serde(default)]
+    pub active_autoeq: Option<String>,
+    #[serde(default)]
+    pub active_device_id: String,
+    #[serde(default)]
+    pub supported_rates: Vec<u32>,
+    #[serde(default)]
+    pub supported_formats: Vec<String>,
+    #[serde(default)]
+    pub ab_loop_a_ms: Option<u64>,
+    #[serde(default)]
+    pub ab_loop_b_ms: Option<u64>,
+    #[serde(default)]
+    pub audio_lab_signal: AudioLabSignal,
+    #[serde(default)]
+    pub signal_path: SignalPathInfo,
+    #[serde(default)]
+    pub flac_md5_hex: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -294,6 +498,16 @@ pub enum ClientRequest {
     SetBitPerfect(bool),
     SetUsbDacHost(bool),
     SetReplayGainMode(ReplayGainMode),
+    SetMixMode(PlaybackMixMode),
+    SetCrossfeed(CrossfeedLevel),
+    SetGainMode(GainMode),
+    SetAutoEq(Option<String>),
+    ReloadAutoEqProfiles,
+    SetAbLoopA(Option<u64>),
+    SetAbLoopB(Option<u64>),
+    ClearAbLoop,
+    SetAudioLabSignal(AudioLabSignal),
+    VerifyTrackIntegrity(u32),
     RefreshDac,
     Shutdown,
 }

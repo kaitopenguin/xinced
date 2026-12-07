@@ -125,6 +125,7 @@ impl SortOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     AudioDac,
+    AudioLab,
     Appearance,
     Lyrics,
     PowerCool,
@@ -132,8 +133,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::AudioDac,
+        Self::AudioLab,
         Self::Appearance,
         Self::Lyrics,
         Self::PowerCool,
@@ -144,6 +146,7 @@ impl SettingsTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::AudioDac => "Audio & DAC",
+            Self::AudioLab => "Audio Lab",
             Self::Appearance => "Appearance",
             Self::Lyrics => "Lyrics Sync",
             Self::PowerCool => "Power & Cool",
@@ -154,7 +157,8 @@ impl SettingsTab {
     #[must_use]
     pub const fn row_count(self) -> usize {
         match self {
-            Self::AudioDac => 5,
+            Self::AudioDac => 6,
+            Self::AudioLab => 6,
             Self::Appearance => 3,
             Self::Lyrics => 2,
             Self::PowerCool => 4,
@@ -1135,14 +1139,11 @@ impl<'a> AppState<'a> {
                 }
             }
             (SettingsTab::AudioDac, 1) => {
-                let next_v = !self.daemon.usb_dac_host;
-                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetUsbDacHost(next_v)) {
+                let next_mix = self.daemon.mix_mode.toggle();
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetMixMode(next_mix)) {
+                    let lbl = st.mix_mode.label();
                     self.sync_daemon_state(st);
-                    self.set_toast(if next_v {
-                        "Bottom USB-C Host: ON"
-                    } else {
-                        "Bottom USB-C Host: OFF (Charging)"
-                    });
+                    self.set_toast(format!("Mode: {lbl}"));
                 }
             }
             (SettingsTab::AudioDac, 2) => {
@@ -1157,24 +1158,110 @@ impl<'a> AppState<'a> {
                 }
             }
             (SettingsTab::AudioDac, 3) => {
-                let next_rg = if dir >= 0 {
-                    self.daemon.replay_gain_mode.next()
+                let next_g = if dir >= 0 {
+                    self.daemon.gain_mode.next()
                 } else {
-                    self.daemon.replay_gain_mode.prev()
+                    self.daemon.gain_mode.prev()
                 };
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SetReplayGainMode(next_rg))
-                {
-                    let lbl = st.replay_gain_mode.label();
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetGainMode(next_g)) {
+                    let lbl = st.gain_mode.label();
                     self.sync_daemon_state(st);
-                    self.set_toast(format!("ReplayGain: {lbl}"));
+                    self.set_toast(format!("Gain: {lbl}"));
                 }
             }
             (SettingsTab::AudioDac, 4) => {
+                let next_cf = if dir >= 0 {
+                    self.daemon.crossfeed.next()
+                } else {
+                    self.daemon.crossfeed.prev()
+                };
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetCrossfeed(next_cf)) {
+                    let lbl = st.crossfeed.label();
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Crossfeed: {lbl}"));
+                }
+            }
+            (SettingsTab::AudioDac, 5) => {
+                let _ = ipc.request(&ClientRequest::ReloadAutoEqProfiles);
+                let list = self.daemon.autoeq_profiles.clone();
+                let next_aeq = if list.is_empty() {
+                    None
+                } else {
+                    match &self.daemon.active_autoeq {
+                        None => list.first().cloned(),
+                        Some(cur) => {
+                            let idx = list.iter().position(|n| n == cur);
+                            match idx {
+                                Some(i) if dir >= 0 => list.get(i + 1).cloned(),
+                                Some(i) if i > 0 => list.get(i - 1).cloned(),
+                                _ => None,
+                            }
+                        }
+                    }
+                };
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetAutoEq(next_aeq)) {
+                    let lbl = st.active_autoeq.clone().unwrap_or_else(|| "Off".to_string());
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("AutoEQ: {lbl}"));
+                }
+            }
+            (SettingsTab::AudioLab, 0) => {
+                let next_sig = if dir >= 0 {
+                    self.daemon.audio_lab_signal.next()
+                } else {
+                    self.daemon.audio_lab_signal.prev()
+                };
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SetAudioLabSignal(next_sig))
+                {
+                    let lbl = st.audio_lab_signal.label();
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Signal: {lbl}"));
+                }
+            }
+            (SettingsTab::AudioLab, 1) => {
+                let cur_pos = self.smooth_pos_ms();
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SetAbLoopA(Some(cur_pos)))
+                {
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Loop A: {}", format_ms(cur_pos)));
+                }
+            }
+            (SettingsTab::AudioLab, 2) => {
+                let cur_pos = self.smooth_pos_ms();
+                if let Ok(DaemonResponse::State(st)) =
+                    ipc.request(&ClientRequest::SetAbLoopB(Some(cur_pos)))
+                {
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Loop B: {}", format_ms(cur_pos)));
+                }
+            }
+            (SettingsTab::AudioLab, 3) => {
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::ClearAbLoop) {
+                    self.sync_daemon_state(st);
+                    self.set_toast("A-B Loop Cleared");
+                }
+            }
+            (SettingsTab::AudioLab, 4) => {
+                if let Some(tid) = self.daemon.current_track_id {
+                    if let Ok(DaemonResponse::State(st)) =
+                        ipc.request(&ClientRequest::VerifyTrackIntegrity(tid))
+                    {
+                        let md5 = st
+                            .flac_md5_hex
+                            .clone()
+                            .unwrap_or_else(|| "N/A (Non-FLAC)".to_string());
+                        self.sync_daemon_state(st);
+                        self.set_toast(format!("MD5: {md5}"));
+                    }
+                }
+            }
+            (SettingsTab::AudioLab, 5) => {
                 if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::RefreshDac) {
                     let name = st.active_dac_name.clone();
                     self.sync_daemon_state(st);
-                    self.set_toast(format!("DAC Rescanned: {name}"));
+                    self.set_toast(format!("Clean DAC Reset: {name}"));
                 }
             }
             (SettingsTab::Appearance, 0) => {
@@ -2404,24 +2491,22 @@ impl<'a> AppState<'a> {
             th.text_muted,
         );
 
-        let raw_dac_label = if self.daemon.cx31993_detected {
-            if self.daemon.bit_perfect {
-                "CX31993 · CLEAN"
+        let raw_dac_label = if self.daemon.signal_path.is_dsd_dop {
+            "DSD DoP · BIT-PERFECT"
+        } else if self.daemon.signal_path.is_bit_perfect {
+            if self.daemon.cx31993_detected {
+                "CX31993 · BIT-PERFECT"
             } else {
-                "CX31993 USB DAC"
+                "BIT-PERFECT"
             }
-        } else if !self.daemon.active_dac_name.is_empty()
-            && self.daemon.active_dac_name != "Brick Pro Speaker"
-        {
+        } else if self.daemon.cx31993_detected {
+            "CX31993 · RESAMPLED"
+        } else if !self.daemon.active_dac_name.is_empty() {
             self.daemon.active_dac_name.as_str()
         } else if self.daemon.headphones_plugged {
             "3.5mm Headphone"
-        } else if self.daemon.bit_perfect {
-            "CLEAN DAC"
-        } else if self.daemon.active_dac_name.is_empty() {
-            "Brick Pro Speaker"
         } else {
-            self.daemon.active_dac_name.as_str()
+            "Internal Speaker"
         };
         let avail_dw = (340 - bw - 8).max(40);
         let dac_badge = truncate_to_width(
@@ -2429,31 +2514,37 @@ impl<'a> AppState<'a> {
             FontFace::JetBrainsMono,
             10,
             raw_dac_label,
-            (avail_dw - 22).max(20) as u32,
+            (avail_dw - 34).max(20) as u32,
         );
-        let dw = (fonts.measure_width(FontFace::JetBrainsMono, 10.0, &dac_badge) as i32 + 22)
+        let dw = (fonts.measure_width(FontFace::JetBrainsMono, 10.0, &dac_badge) as i32 + 34)
             .min(avail_dw);
-        if avail_dw >= 44 {
+        if avail_dw >= 48 {
             let dx = art_x + bw + 8;
+            let led_col = if self.daemon.signal_path.is_bit_perfect {
+                Color::RGB(52, 211, 153) // Audiophile emerald LED
+            } else {
+                ACCENT_AMBER // Resampled/DSP amber LED
+            };
             fill_rounded_rect_aa(canvas, dx, meta_y + 66, dw, 24, 12, th.pill_bg);
             draw_rounded_border(canvas, dx, meta_y + 66, dw, 24, 12, th.border_subtle);
+            fill_rounded_rect_aa(canvas, dx + 9, meta_y + 75, 6, 6, 3, led_col);
             fonts.draw_text_centered_y(
                 canvas,
                 FontFace::JetBrainsMono,
                 10,
                 &dac_badge,
-                dx + 11,
+                dx + 20,
                 meta_y + 66,
                 24,
-                if self.daemon.cx31993_detected || self.daemon.bit_perfect {
-                    th.accent_secondary
+                if self.daemon.signal_path.is_bit_perfect {
+                    Color::RGB(167, 243, 208)
                 } else {
                     th.text_muted
                 },
             );
         }
 
-        // Progress bar (3px) + timestamps
+        // Progress bar (3px) + A-B Loop markers + timestamps
         let pos_ms = self.smooth_pos_ms();
         let bar_y = meta_y + 110;
         draw_progress_bar(
@@ -2464,6 +2555,16 @@ impl<'a> AppState<'a> {
             pos_ms,
             self.daemon.duration_ms,
             self.seeking_active,
+            &th,
+        );
+        draw_ab_loop_markers(
+            canvas,
+            art_x,
+            bar_y,
+            340,
+            self.daemon.ab_loop_a_ms,
+            self.daemon.ab_loop_b_ms,
+            self.daemon.duration_ms,
             &th,
         );
         fonts.draw_text(
@@ -2958,20 +3059,27 @@ impl<'a> AppState<'a> {
 
         let subtitle = match cur_tab {
             SettingsTab::AudioDac => {
-                if self.daemon.cx31993_detected {
-                    format!(
-                        "Detected: {} ({:.1} kHz)",
-                        self.daemon.active_dac_name,
-                        f64::from(self.daemon.active_sample_rate) / 1000.0
-                    )
-                } else if self.daemon.active_dac_name.is_empty() {
-                    "Output: System Default / 3.5mm".to_string()
+                let led = if self.daemon.signal_path.is_bit_perfect {
+                    "BIT-PERFECT"
                 } else {
-                    format!(
-                        "Active: {} ({:.1} kHz)",
-                        self.daemon.active_dac_name,
-                        f64::from(self.daemon.active_sample_rate) / 1000.0
-                    )
+                    "RESAMPLED"
+                };
+                format!(
+                    "{} ({:.1} kHz) · {led}",
+                    if self.daemon.active_dac_name.is_empty() {
+                        "Audio Output"
+                    } else {
+                        &self.daemon.active_dac_name
+                    },
+                    f64::from(self.daemon.active_sample_rate) / 1000.0
+                )
+            }
+            SettingsTab::AudioLab => {
+                let sp = &self.daemon.signal_path;
+                if sp.source_desc.is_empty() {
+                    "Signal Path Inspector & Headphone Test Suite".to_string()
+                } else {
+                    format!("{} -> {} -> {}", sp.source_desc, sp.dsp_desc, sp.output_desc)
                 }
             }
             SettingsTab::Appearance => "Customize Liner-inspired theme & background blur".to_string(),
@@ -2982,8 +3090,10 @@ impl<'a> AppState<'a> {
 
         fill_rounded_rect_aa(canvas, rx, my + 74, rw, 44, 10, th.bg_card);
         draw_rounded_border(canvas, rx, my + 74, rw, 44, 10, th.border_subtle);
-        let sub_col = if cur_tab == SettingsTab::AudioDac && self.daemon.cx31993_detected {
-            th.accent_secondary
+        let sub_col = if (cur_tab == SettingsTab::AudioDac || cur_tab == SettingsTab::AudioLab)
+            && self.daemon.signal_path.is_bit_perfect
+        {
+            Color::RGB(52, 211, 153)
         } else {
             th.text_muted
         };
@@ -3004,31 +3114,85 @@ impl<'a> AppState<'a> {
             SettingsTab::AudioDac => vec![
                 (
                     "Audio Output Device",
-                    "Prefer USB DAC (CX31993) or 3.5mm jack",
+                    "Auto USB DAC, USB Only, or Internal 3.5mm/Speaker",
                     self.daemon.output_mode.label().to_string(),
                     None,
                 ),
                 (
-                    "Bottom USB-C DAC Host",
-                    "Enable OTG host for USB-C DACs (restores charging on exit)",
-                    String::new(),
-                    Some(self.daemon.usb_dac_host),
+                    "Playback Mix Mode",
+                    "Exclusive direct hw:X,0 or Shared Game-Mix (dmix)",
+                    self.daemon.mix_mode.label().to_string(),
+                    None,
                 ),
                 (
                     "Clean DAC / Bit-Perfect",
-                    "Unity gain 1.0, bypass DSP/EQ/ReplayGain, zero-fill flush",
+                    "Unity 0.0dB bypass, DoP DSD & zero-fill buffer flush",
                     String::new(),
                     Some(self.daemon.bit_perfect),
                 ),
                 (
-                    "ReplayGain",
-                    "Normalize loudness across tracks/albums",
-                    self.daemon.replay_gain_mode.label().to_string(),
+                    "Output Gain Stage",
+                    "Low (-6dB IEM), Normal (0dB), High (+3dB High-Z)",
+                    self.daemon.gain_mode.label().to_string(),
+                    None,
+                ),
+                (
+                    "Bauer Crossfeed",
+                    "64-bit binaural speaker-like crossfeed for IEMs",
+                    self.daemon.crossfeed.label().to_string(),
+                    None,
+                ),
+                (
+                    "AutoEQ Profile (.txt)",
+                    "Oratory1990 / Squiglink profiles in eq_profiles/",
+                    self.daemon
+                        .active_autoeq
+                        .clone()
+                        .unwrap_or_else(|| "Off".to_string()),
+                    None,
+                ),
+            ],
+            SettingsTab::AudioLab => vec![
+                (
+                    "IEM / HP Test Generator",
+                    "Pink/White Noise, 20Hz-20kHz Sweep, L/R, Phase Check",
+                    self.daemon.audio_lab_signal.label().to_string(),
+                    None,
+                ),
+                (
+                    "A-B Loop Point A",
+                    "Press Confirm to mark loop start at current position",
+                    self.daemon
+                        .ab_loop_a_ms
+                        .map_or_else(|| "Unset".to_string(), format_ms),
+                    None,
+                ),
+                (
+                    "A-B Loop Point B",
+                    "Press Confirm to mark loop end at current position",
+                    self.daemon
+                        .ab_loop_b_ms
+                        .map_or_else(|| "Unset".to_string(), format_ms),
+                    None,
+                ),
+                (
+                    "Clear A-B Loop",
+                    "Disable seamless A-B section repeat",
+                    "Clear".to_string(),
+                    None,
+                ),
+                (
+                    "FLAC MD5 Checksum",
+                    "Verify embedded header audio integrity hash",
+                    self.daemon
+                        .flac_md5_hex
+                        .as_deref()
+                        .map_or_else(|| "Verify".to_string(), |s| s.chars().take(12).collect()),
                     None,
                 ),
                 (
                     "Reset / Clean Audio DAC",
-                    "Restart ALSA stream, route Speaker/HP & flush buffer (F2)",
+                    "Re-open ALSA hw stream, route Speaker/HP & flush (F2)",
                     "Reset Now".to_string(),
                     None,
                 ),
@@ -3551,6 +3715,43 @@ fn draw_icon(
         tex.set_color_mod(color.r, color.g, color.b);
         tex.set_alpha_mod(color.a);
         let _ = canvas.copy(tex, None, Some(Rect::new(x, y, size, size)));
+    }
+}
+
+fn draw_ab_loop_markers(
+    canvas: &mut Canvas<Window>,
+    x: i32,
+    y: i32,
+    w: i32,
+    a_ms: Option<u64>,
+    b_ms: Option<u64>,
+    dur_ms: u64,
+    th: &ThemeColors,
+) {
+    if dur_ms == 0 {
+        return;
+    }
+    let pos_x = |ms: u64| -> i32 {
+        let f = (ms as f64 / dur_ms as f64).clamp(0.0, 1.0);
+        x + (f64::from(w) * f).round() as i32
+    };
+    if let (Some(a), Some(b)) = (a_ms, b_ms) {
+        if b > a {
+            let ax = pos_x(a);
+            let bx = pos_x(b);
+            canvas.set_draw_color(th.accent_secondary);
+            let _ = canvas.fill_rect(Rect::new(ax, y, (bx - ax).max(2) as u32, 3));
+        }
+    }
+    if let Some(a) = a_ms {
+        let ax = pos_x(a);
+        canvas.set_draw_color(Color::RGB(52, 211, 153));
+        let _ = canvas.fill_rect(Rect::new(ax - 1, y - 4, 2, 11));
+    }
+    if let Some(b) = b_ms {
+        let bx = pos_x(b);
+        canvas.set_draw_color(ACCENT_AMBER);
+        let _ = canvas.fill_rect(Rect::new(bx - 1, y - 4, 2, 11));
     }
 }
 

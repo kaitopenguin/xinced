@@ -1,10 +1,9 @@
-mod dac;
-mod dsp;
-mod engine;
+mod audio;
 mod ipc;
 mod library;
 
-use engine::{load_resume, AudioEngine, ResumeState};
+use audio::device_manager;
+use audio::engine::{load_resume, AudioEngine, ResumeState};
 use ipc::{spawn_ipc_server, IpcCommand};
 use library::{
     cache_file_path, discover_music_dirs, load_cached_library, save_cached_library,
@@ -382,6 +381,49 @@ fn main() {
                     engine.refresh_output_device();
                     DaemonResponse::State(engine.state.clone())
                 }
+                ClientRequest::SetMixMode(m) => {
+                    engine.set_mix_mode(m);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetCrossfeed(c) => {
+                    engine.set_crossfeed(c);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetGainMode(g) => {
+                    engine.set_gain_mode(g);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetAutoEq(prof) => {
+                    engine.set_autoeq(prof);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::ReloadAutoEqProfiles => {
+                    engine.reload_autoeq_profiles();
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetAbLoopA(a) => {
+                    let b = engine.state.ab_loop_b_ms;
+                    engine.set_ab_loop(a, b);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetAbLoopB(b) => {
+                    let a = engine.state.ab_loop_a_ms;
+                    engine.set_ab_loop(a, b);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::ClearAbLoop => {
+                    engine.set_ab_loop(None, None);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetAudioLabSignal(sig) => {
+                    engine.set_audio_lab_signal(sig);
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::VerifyTrackIntegrity(tid) => {
+                    let tr = find_track(&tracks, tid).cloned();
+                    engine.verify_track_integrity(tr.as_ref());
+                    DaemonResponse::State(engine.state.clone())
+                }
                 ClientRequest::Shutdown => {
                     engine.save_resume(&tracks);
                     let _ = save_cached_library(&cache_path, &tracks);
@@ -434,8 +476,8 @@ fn main() {
             }
             prev_cb_ticks = cur_cb;
 
-            // Hot-plug USB DAC (CX31993) & 3.5mm Headphone detection
-            let probed = dac::probe_dac_info();
+            // Hot-plug USB DAC & 3.5mm Headphone detection
+            let probed = device_manager::probe_dac_info();
             let want_usb = engine.state.output_mode != xinced_proto::AudioOutputMode::Onboard35mm;
             if want_usb && probed.usb_card_idx != engine.usb_card_idx {
                 eprintln!(

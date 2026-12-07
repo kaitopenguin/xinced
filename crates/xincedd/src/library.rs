@@ -10,7 +10,7 @@ use xinced_proto::{LibraryCache, LibraryError, TrackMeta};
 
 const CACHE_VERSION: u32 = 2;
 const AUDIO_EXTS: &[&str] = &[
-    "flac", "wav", "alac", "m4a", "mp4", "mp3", "ogg", "opus", "aac", "aiff", "aif",
+    "flac", "wav", "alac", "m4a", "mp4", "mp3", "ogg", "opus", "aac", "aiff", "aif", "dsf", "dff",
 ];
 
 const DEFAULT_WHITELIST: &[&str] = &[
@@ -496,7 +496,13 @@ fn read_track_metadata(
     let mut rg_track = None;
     let mut rg_album = None;
 
-    if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+    if ext_lower == "dsf" || ext_lower == "dff" {
+        if let Some((sr, dur_ms)) = probe_dsd_header_meta(path, ext_lower) {
+            sample_rate = sr;
+            duration_ms = dur_ms;
+            bit_depth = 1;
+        }
+    } else if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
         let props = tagged.properties();
         duration_ms = props.duration().as_millis() as u64;
         if let Some(sr) = props.sample_rate() {
@@ -571,8 +577,16 @@ fn read_track_metadata(
             .unwrap_or_else(|| display_artist.clone());
     }
 
-    let codec = ext_lower.to_ascii_uppercase();
-    let is_hires = sample_rate > 48000 || bit_depth > 16;
+    let codec = if ext_lower == "dsf" || ext_lower == "dff" {
+        match sample_rate {
+            0..=3_200_000 => "DSD64".to_string(),
+            3_200_001..=6_400_000 => "DSD128".to_string(),
+            _ => "DSD256".to_string(),
+        }
+    } else {
+        ext_lower.to_ascii_uppercase()
+    };
+    let is_hires = sample_rate > 48000 || bit_depth > 16 || ext_lower == "dsf" || ext_lower == "dff";
 
     TrackMeta {
         id,
@@ -601,6 +615,29 @@ fn read_track_metadata(
         last_played_ts: prev.map_or(0, |p| p.last_played_ts),
         is_favorite: prev.map_or(false, |p| p.is_favorite),
     }
+}
+
+fn probe_dsd_header_meta(path: &Path, ext_lower: &str) -> Option<(u32, u64)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut hdr = [0_u8; 96];
+    let n = f.read(&mut hdr).ok()?;
+    if ext_lower == "dsf" && n >= 64 && hdr.get(0..4) == Some(b"DSD ") {
+        let sr = u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]]);
+        let sample_count = u64::from_le_bytes([
+            hdr[56], hdr[57], hdr[58], hdr[59], hdr[60], hdr[61], hdr[62], hdr[63],
+        ]);
+        if sr > 0 {
+            let dur_ms = (sample_count.saturating_mul(1000)) / u64::from(sr);
+            return Some((sr, dur_ms));
+        }
+    } else if ext_lower == "dff" && n >= 16 && hdr.get(0..4) == Some(b"FRM8") {
+        let sr = 2_822_400_u32;
+        let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let dur_ms = (file_len.saturating_mul(4000)) / u64::from(sr);
+        return Some((sr, dur_ms));
+    }
+    None
 }
 
 fn parse_rg_db(raw: &str) -> Option<f32> {

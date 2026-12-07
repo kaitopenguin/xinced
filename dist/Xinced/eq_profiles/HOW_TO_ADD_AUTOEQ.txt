@@ -1,0 +1,6 @@
+Place Oratory1990 / Squiglink / AutoEQ ParametricEQ .txt files here.
+Example format:
+Preamp: -6.2 dB
+Filter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71
+Filter 2: ON PK Fc 2400 Hz Gain -3.1 dB Q 1.85
+Filter 3: ON HSC Fc 10000 Hz Gain 2.0 dB Q 0.70
