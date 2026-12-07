@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.1-blueviolet.svg" alt="Version 0.2.1" />
+  <img src="https://img.shields.io/badge/version-0.1-blueviolet.svg" alt="Version 0.1" />
   <img src="https://img.shields.io/badge/rust-2021-orange.svg" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/target-aarch64--linux--gnu-blue.svg" alt="ARM64 Linux" />
   <img src="https://img.shields.io/badge/device-TrimUI%20Brick%20Pro-blueviolet.svg" alt="TrimUI Brick Pro" />

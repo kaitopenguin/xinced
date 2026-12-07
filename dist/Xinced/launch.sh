@@ -41,7 +41,7 @@ fi
 chmod +x "$APP_DIR/xincedd" "$APP_DIR/xinced-ui" 2>/dev/null || true
 
 # Restart xincedd if an older background daemon is running from before an SD card update
-XINCED_VER="0.2.1"
+XINCED_VER="0.1"
 if pgrep -x "xincedd" > /dev/null 2>&1; then
     CUR_VER="$(cat /tmp/xincedd.ver 2>/dev/null || true)"
     if [ "$CUR_VER" != "$XINCED_VER" ] || [ ! -f /tmp/xincedd.stamp ] || [ "$APP_DIR/xincedd" -nt /tmp/xincedd.stamp ]; then
