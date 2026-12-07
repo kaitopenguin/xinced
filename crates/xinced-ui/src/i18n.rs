@@ -104,10 +104,26 @@ impl BackdropStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct UiSettings {
     pub language: Language,
     pub backdrop_style: BackdropStyle,
+    pub theme_slug: String,
+    pub blur_intensity: u8,
+    pub backdrop_dimming: u8,
+    pub enabled_views_mask: u8,
+    pub visualizer_style: u8,
+    pub visualizer_sens_db: i8,
+    pub ui_font_scale: u8,
+    pub lyrics_font_px: u16,
+    pub lyrics_line_spacing: u8,
+    pub lyrics_align_center: bool,
+    pub word_sweep_enabled: bool,
+    pub word_pop_enabled: bool,
+    pub lyrics_auto_fetch: bool,
+    pub lyrics_source_mode: u8,
+    pub haptic_level: u8,
+    pub auto_screen_off_secs: u16,
 }
 
 impl Default for UiSettings {
@@ -115,6 +131,22 @@ impl Default for UiSettings {
         Self {
             language: Language::detect_system(),
             backdrop_style: BackdropStyle::SpicyBlurredMotion,
+            theme_slug: String::from("liner-editorial"),
+            blur_intensity: 70,
+            backdrop_dimming: 45,
+            enabled_views_mask: 0xFF,
+            visualizer_style: 0,
+            visualizer_sens_db: 0,
+            ui_font_scale: 100,
+            lyrics_font_px: 34,
+            lyrics_line_spacing: 140,
+            lyrics_align_center: false,
+            word_sweep_enabled: true,
+            word_pop_enabled: true,
+            lyrics_auto_fetch: true,
+            lyrics_source_mode: 0,
+            haptic_level: 1,
+            auto_screen_off_secs: 0,
         }
     }
 }
@@ -156,8 +188,66 @@ impl UiSettings {
                                 Language::En
                             };
                         }
-                        "backdrop_style" => {
-                            s.backdrop_style = BackdropStyle::from_code(val);
+                        "backdrop_style" => s.backdrop_style = BackdropStyle::from_code(val),
+                        "theme_slug" if !val.is_empty() => s.theme_slug = val.to_string(),
+                        "blur_intensity" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.blur_intensity = n.clamp(10, 100);
+                            }
+                        }
+                        "backdrop_dimming" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.backdrop_dimming = n.clamp(10, 80);
+                            }
+                        }
+                        "enabled_views_mask" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.enabled_views_mask = n.max(1);
+                            }
+                        }
+                        "visualizer_style" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.visualizer_style = n % 3;
+                            }
+                        }
+                        "visualizer_sens_db" => {
+                            if let Ok(n) = val.parse::<i8>() {
+                                s.visualizer_sens_db = n.clamp(-12, 12);
+                            }
+                        }
+                        "ui_font_scale" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.ui_font_scale = n.clamp(85, 130);
+                            }
+                        }
+                        "lyrics_font_px" => {
+                            if let Ok(n) = val.parse::<u16>() {
+                                s.lyrics_font_px = n.clamp(24, 46);
+                            }
+                        }
+                        "lyrics_line_spacing" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.lyrics_line_spacing = n.clamp(125, 165);
+                            }
+                        }
+                        "lyrics_align_center" => s.lyrics_align_center = val == "true",
+                        "word_sweep_enabled" => s.word_sweep_enabled = val != "false",
+                        "word_pop_enabled" => s.word_pop_enabled = val != "false",
+                        "lyrics_auto_fetch" => s.lyrics_auto_fetch = val != "false",
+                        "lyrics_source_mode" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.lyrics_source_mode = n % 3;
+                            }
+                        }
+                        "haptic_level" => {
+                            if let Ok(n) = val.parse::<u8>() {
+                                s.haptic_level = n % 3;
+                            }
+                        }
+                        "auto_screen_off_secs" => {
+                            if let Ok(n) = val.parse::<u16>() {
+                                s.auto_screen_off_secs = n;
+                            }
                         }
                         _ => {}
                     }
@@ -167,11 +257,44 @@ impl UiSettings {
         s
     }
 
-    pub fn save(self) {
+    pub fn save(&self) {
         let body = format!(
-            "language = \"{}\"\nbackdrop_style = \"{}\"\n",
+            "language = \"{}\"\n\
+             backdrop_style = \"{}\"\n\
+             theme_slug = \"{}\"\n\
+             blur_intensity = {}\n\
+             backdrop_dimming = {}\n\
+             enabled_views_mask = {}\n\
+             visualizer_style = {}\n\
+             visualizer_sens_db = {}\n\
+             ui_font_scale = {}\n\
+             lyrics_font_px = {}\n\
+             lyrics_line_spacing = {}\n\
+             lyrics_align_center = {}\n\
+             word_sweep_enabled = {}\n\
+             word_pop_enabled = {}\n\
+             lyrics_auto_fetch = {}\n\
+             lyrics_source_mode = {}\n\
+             haptic_level = {}\n\
+             auto_screen_off_secs = {}\n",
             self.language.code(),
-            self.backdrop_style.code()
+            self.backdrop_style.code(),
+            self.theme_slug,
+            self.blur_intensity,
+            self.backdrop_dimming,
+            self.enabled_views_mask,
+            self.visualizer_style,
+            self.visualizer_sens_db,
+            self.ui_font_scale,
+            self.lyrics_font_px,
+            self.lyrics_line_spacing,
+            self.lyrics_align_center,
+            self.word_sweep_enabled,
+            self.word_pop_enabled,
+            self.lyrics_auto_fetch,
+            self.lyrics_source_mode,
+            self.haptic_level,
+            self.auto_screen_off_secs,
         );
         let _ = fs::write(Self::file_path(), body);
     }

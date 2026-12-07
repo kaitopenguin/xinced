@@ -7,7 +7,9 @@ mod ipc_client;
 mod lyrics;
 mod text;
 mod theme;
+mod themes_registry;
 mod ui;
+mod views;
 
 use assets::{CoverArtBundle, IconSet};
 use input::{ActionEvent, InputHandler};

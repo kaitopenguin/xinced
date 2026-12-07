@@ -368,6 +368,85 @@ impl AudioLabSignal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ResamplerQuality {
+    #[default]
+    SincHigh,
+    Linear,
+    IntegerMultipleOnly,
+}
+
+impl ResamplerQuality {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SincHigh => Self::Linear,
+            Self::Linear => Self::IntegerMultipleOnly,
+            Self::IntegerMultipleOnly => Self::SincHigh,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SincHigh => "Sinc High",
+            Self::Linear => "Linear Fast",
+            Self::IntegerMultipleOnly => "Integer-Multiple Only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DitherMode {
+    None,
+    #[default]
+    Tpdf,
+    NoiseShaping,
+}
+
+impl DitherMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::Tpdf,
+            Self::Tpdf => Self::NoiseShaping,
+            Self::NoiseShaping => Self::None,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Tpdf => "TPDF",
+            Self::NoiseShaping => "Noise Shaping",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PeqBandDto {
+    pub freq_hz: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl PeqBandDto {
+    #[must_use]
+    pub fn default_10_bands() -> Vec<Self> {
+        [
+            31.0_f32, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+        ]
+        .into_iter()
+        .map(|freq_hz| Self {
+            freq_hz,
+            gain_db: 0.0,
+            q: 1.41,
+        })
+        .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SignalPathInfo {
     pub source_desc: String,
@@ -467,6 +546,36 @@ pub struct DaemonState {
     pub signal_path: SignalPathInfo,
     #[serde(default)]
     pub flac_md5_hex: Option<String>,
+    #[serde(default)]
+    pub spectrum_64: Vec<u8>,
+    #[serde(default)]
+    pub vu_left_db: f32,
+    #[serde(default)]
+    pub vu_right_db: f32,
+    #[serde(default)]
+    pub vu_peak_l: bool,
+    #[serde(default)]
+    pub vu_peak_r: bool,
+    #[serde(default)]
+    pub daemon_cpu_pct: f32,
+    #[serde(default)]
+    pub daemon_ram_mb: f32,
+    #[serde(default)]
+    pub dynamic_range_db: f32,
+    #[serde(default)]
+    pub peq_bands: Vec<PeqBandDto>,
+    #[serde(default)]
+    pub resampler_quality: ResamplerQuality,
+    #[serde(default)]
+    pub dither_mode: DitherMode,
+    #[serde(default)]
+    pub per_device_memory: bool,
+    #[serde(default)]
+    pub prevent_clipping: bool,
+    #[serde(default)]
+    pub resume_on_startup: bool,
+    #[serde(default)]
+    pub smart_shuffle_bias: bool,
     pub last_error: Option<String>,
 }
 
@@ -507,6 +616,13 @@ pub enum ClientRequest {
     SetAbLoopB(Option<u64>),
     ClearAbLoop,
     SetAudioLabSignal(AudioLabSignal),
+    SetPeqBand { idx: usize, freq_hz: f32, gain_db: f32, q: f32 },
+    SetResamplerQuality(ResamplerQuality),
+    SetDitherMode(DitherMode),
+    SetPerDeviceMemory(bool),
+    SetPreventClipping(bool),
+    SetResumeOnStartup(bool),
+    SetSmartShuffleBias(bool),
     VerifyTrackIntegrity(u32),
     RefreshDac,
     Shutdown,

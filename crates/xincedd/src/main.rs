@@ -419,6 +419,43 @@ fn main() {
                     engine.set_audio_lab_signal(sig);
                     DaemonResponse::State(engine.state.clone())
                 }
+                ClientRequest::SetPeqBand { idx, freq_hz, gain_db, q } => {
+                    if engine.state.peq_bands.len() != 10 {
+                        engine.state.peq_bands = xinced_proto::PeqBandDto::default_10_bands();
+                    }
+                    if let Some(band) = engine.state.peq_bands.get_mut(idx) {
+                        band.freq_hz = freq_hz.clamp(20.0, 20_000.0);
+                        band.gain_db = gain_db.clamp(-12.0, 12.0);
+                        band.q = q.clamp(0.5, 10.0);
+                    }
+                    let mapped_idx = (idx / 2).min(4);
+                    engine.set_eq_band(mapped_idx, gain_db.clamp(-12.0, 12.0));
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetResamplerQuality(q) => {
+                    engine.state.resampler_quality = q;
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetDitherMode(d) => {
+                    engine.state.dither_mode = d;
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetPerDeviceMemory(v) => {
+                    engine.state.per_device_memory = v;
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetPreventClipping(v) => {
+                    engine.state.prevent_clipping = v;
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetResumeOnStartup(v) => {
+                    engine.state.resume_on_startup = v;
+                    DaemonResponse::State(engine.state.clone())
+                }
+                ClientRequest::SetSmartShuffleBias(v) => {
+                    engine.state.smart_shuffle_bias = v;
+                    DaemonResponse::State(engine.state.clone())
+                }
                 ClientRequest::VerifyTrackIntegrity(tid) => {
                     let tr = find_track(&tracks, tid).cloned();
                     engine.verify_track_integrity(tr.as_ref());

@@ -8,6 +8,11 @@ use crate::theme::{
     draw_rounded_border, fill_rounded_rect_aa, LyricsBlurLevel, Spring, ThemeColors, ThemeId,
     ACCENT_AMBER,
 };
+use crate::themes_registry::{ThemeCategory, THEMES};
+use crate::views::{
+    render_audiophile_telemetry, render_dual_vu_meter, render_theatre_view,
+    render_vinyl_turntable, render_visualizer_studio, VisualizerStyle, VuBallistics,
+};
 use sdl2::pixels::Color;
 use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Canvas};
@@ -32,17 +37,78 @@ pub enum Screen {
 pub enum NowPlayingMode {
     SplitView,
     FullscreenLyrics,
+    TheatreView,
+    VisualizerStudio,
+    DualAnalogVuMeter,
     Cassette,
+    VinylTurntable,
+    AudiophileTelemetry,
 }
 
 impl NowPlayingMode {
+    pub const ALL: [Self; 8] = [
+        Self::SplitView,
+        Self::FullscreenLyrics,
+        Self::TheatreView,
+        Self::VisualizerStudio,
+        Self::DualAnalogVuMeter,
+        Self::Cassette,
+        Self::VinylTurntable,
+        Self::AudiophileTelemetry,
+    ];
+
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::SplitView => 1 << 0,
+            Self::FullscreenLyrics => 1 << 1,
+            Self::TheatreView => 1 << 2,
+            Self::VisualizerStudio => 1 << 3,
+            Self::DualAnalogVuMeter => 1 << 4,
+            Self::Cassette => 1 << 5,
+            Self::VinylTurntable => 1 << 6,
+            Self::AudiophileTelemetry => 1 << 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SplitView => "Split View",
+            Self::FullscreenLyrics => "Only Lyrics",
+            Self::TheatreView => "Theatre View",
+            Self::VisualizerStudio => "Visualizer Studio",
+            Self::DualAnalogVuMeter => "Dual Analog VU",
+            Self::Cassette => "Walkman Cassette",
+            Self::VinylTurntable => "Vinyl Turntable",
+            Self::AudiophileTelemetry => "Audiophile Telemetry",
+        }
+    }
+
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::SplitView => Self::FullscreenLyrics,
-            Self::FullscreenLyrics => Self::Cassette,
-            Self::Cassette => Self::SplitView,
+            Self::FullscreenLyrics => Self::TheatreView,
+            Self::TheatreView => Self::VisualizerStudio,
+            Self::VisualizerStudio => Self::DualAnalogVuMeter,
+            Self::DualAnalogVuMeter => Self::Cassette,
+            Self::Cassette => Self::VinylTurntable,
+            Self::VinylTurntable => Self::AudiophileTelemetry,
+            Self::AudiophileTelemetry => Self::SplitView,
         }
+    }
+
+    #[must_use]
+    pub fn next_enabled(self, mask: u8) -> Self {
+        let mut cur = self;
+        for _ in 0..8 {
+            cur = cur.next();
+            if (mask & cur.bit()) != 0 {
+                return cur;
+            }
+        }
+        Self::SplitView
     }
 }
 
@@ -183,12 +249,12 @@ impl SettingsTab {
     #[must_use]
     pub const fn row_count(self) -> usize {
         match self {
-            Self::AudioDac => 6,
-            Self::AudioLab => 6,
-            Self::Appearance => 5,
-            Self::Lyrics => 2,
-            Self::PowerCool => 4,
-            Self::Controls => 2,
+            Self::AudioDac => 7,
+            Self::AudioLab => 7,
+            Self::Appearance => 7,
+            Self::Lyrics => 7,
+            Self::PowerCool => 7,
+            Self::Controls => 6,
         }
     }
 }
@@ -254,9 +320,14 @@ pub struct AppState<'a> {
     wrapped_cache_key: Option<(u32, NowPlayingMode)>,
     pub cover: CoverArtBundle<'a>,
     pub theme: ThemeId,
+    pub ui_cfg: UiSettings,
     pub language: Language,
     pub backdrop_style: BackdropStyle,
     pub orbital_time: f32,
+    pub vu_ballistics: VuBallistics,
+    pub vinyl_angle: f64,
+    pub theatre_wake_at: Instant,
+    pub peq_selected_band: usize,
     active_lyric_line_id: Option<usize>,
     past_lyric_line_id: Option<usize>,
     past_line_fade_at: Instant,
@@ -309,10 +380,15 @@ impl<'a> AppState<'a> {
             wrapped_lyrics: Vec::new(),
             wrapped_cache_key: None,
             cover,
-            theme: ThemeId::Violet,
+            theme: ThemeId::from_slug(&ui_cfg.theme_slug),
             language: ui_cfg.language,
             backdrop_style: ui_cfg.backdrop_style,
             orbital_time: 0.0,
+            vu_ballistics: VuBallistics::default(),
+            vinyl_angle: 0.0,
+            theatre_wake_at: now,
+            peq_selected_band: 0,
+            ui_cfg,
             active_lyric_line_id: None,
             past_lyric_line_id: None,
             past_line_fade_at: now,
@@ -332,12 +408,12 @@ impl<'a> AppState<'a> {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
-    fn save_ui_settings(&self) {
-        UiSettings {
-            language: self.language,
-            backdrop_style: self.backdrop_style,
-        }
-        .save();
+    fn save_ui_settings(&mut self) {
+        self.ui_cfg.language = self.language;
+        self.ui_cfg.backdrop_style = self.backdrop_style;
+        self.ui_cfg.theme_slug = self.theme.slug().to_string();
+        self.ui_cfg.auto_screen_off_secs = self.auto_screen_off_secs;
+        self.ui_cfg.save();
     }
 
     pub fn sync_daemon_state(&mut self, st: DaemonState) {
@@ -1093,7 +1169,9 @@ impl<'a> AppState<'a> {
             }
             ActionEvent::Y => {
                 self.prev_np_mode = self.np_mode;
-                self.np_mode = self.np_mode.next();
+                self.np_mode = self.np_mode.next_enabled(self.ui_cfg.enabled_views_mask);
+                self.mode_fade = 0.0;
+                self.set_toast(self.np_mode.label());
                 self.mode_fade = 0.0;
             }
             ActionEvent::Left => {
@@ -1178,6 +1256,7 @@ impl<'a> AppState<'a> {
     fn adjust_setting_row(&mut self, tab: usize, row: usize, dir: i32, ipc: &mut IpcClient) {
         let s_tab = SettingsTab::ALL[tab.min(SettingsTab::ALL.len() - 1)];
         match (s_tab, row) {
+            // 1. Audio & DAC Engine
             (SettingsTab::AudioDac, 0) => {
                 let next_m = if dir >= 0 {
                     self.daemon.output_mode.next()
@@ -1203,37 +1282,76 @@ impl<'a> AppState<'a> {
                 if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetBitPerfect(next_bp)) {
                     self.sync_daemon_state(st);
                     self.set_toast(if next_bp {
-                        "Clean DAC / Bit-Perfect: ON"
+                        "Bit-Perfect / Clean DAC: ON"
                     } else {
-                        "Clean DAC / Bit-Perfect: OFF"
+                        "Bit-Perfect / Clean DAC: OFF"
                     });
                 }
             }
             (SettingsTab::AudioDac, 3) => {
-                let next_g = if dir >= 0 {
-                    self.daemon.gain_mode.next()
-                } else {
-                    self.daemon.gain_mode.prev()
-                };
-                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetGainMode(next_g)) {
-                    let lbl = st.gain_mode.label();
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::RefreshDac) {
+                    let name = st.active_dac_name.clone();
                     self.sync_daemon_state(st);
-                    self.set_toast(format!("Gain: {lbl}"));
+                    self.set_toast(format!("Clean DAC Reset: {name}"));
                 }
             }
             (SettingsTab::AudioDac, 4) => {
-                let next_cf = if dir >= 0 {
-                    self.daemon.crossfeed.next()
-                } else {
-                    self.daemon.crossfeed.prev()
-                };
-                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetCrossfeed(next_cf)) {
-                    let lbl = st.crossfeed.label();
+                let next_rq = self.daemon.resampler_quality.next();
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetResamplerQuality(next_rq)) {
+                    let lbl = st.resampler_quality.label();
                     self.sync_daemon_state(st);
-                    self.set_toast(format!("Crossfeed: {lbl}"));
+                    self.set_toast(format!("Resampler: {lbl}"));
                 }
             }
             (SettingsTab::AudioDac, 5) => {
+                let next_dm = self.daemon.dither_mode.next();
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetDitherMode(next_dm)) {
+                    let lbl = st.dither_mode.label();
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Dithering: {lbl}"));
+                }
+            }
+            (SettingsTab::AudioDac, 6) => {
+                let next_mem = !self.daemon.per_device_memory;
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetPerDeviceMemory(next_mem)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(if next_mem { "Per-Device Memory: ON" } else { "Per-Device Memory: OFF" });
+                }
+            }
+
+            // 2. DSP & Equalizer (10-Band PEQ, AutoEQ, ReplayGain, Preamp, Crossfeed, Transition)
+            (SettingsTab::AudioLab, 0) => {
+                self.peq_selected_band = if dir >= 0 {
+                    (self.peq_selected_band + 1) % 10
+                } else {
+                    (self.peq_selected_band + 9) % 10
+                };
+                self.set_toast(format!("PEQ Band #{}", self.peq_selected_band + 1));
+            }
+            (SettingsTab::AudioLab, 1) => {
+                let idx = self.peq_selected_band.min(9);
+                let cur = self
+                    .daemon
+                    .peq_bands
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(xinced_proto::PeqBandDto {
+                        freq_hz: 1000.0,
+                        gain_db: 0.0,
+                        q: 1.41,
+                    });
+                let next_gain = (cur.gain_db + if dir >= 0 { 1.0 } else { -1.0 }).clamp(-12.0, 12.0);
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetPeqBand {
+                    idx,
+                    freq_hz: cur.freq_hz,
+                    gain_db: next_gain,
+                    q: cur.q,
+                }) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("PEQ {}Hz: {next_gain:+.1} dB", cur.freq_hz as i32));
+                }
+            }
+            (SettingsTab::AudioLab, 2) => {
                 let _ = ipc.request(&ClientRequest::ReloadAutoEqProfiles);
                 let list = self.daemon.autoeq_profiles.clone();
                 let next_aeq = if list.is_empty() {
@@ -1257,77 +1375,58 @@ impl<'a> AppState<'a> {
                     self.set_toast(format!("AutoEQ: {lbl}"));
                 }
             }
-            (SettingsTab::AudioLab, 0) => {
-                let next_sig = if dir >= 0 {
-                    self.daemon.audio_lab_signal.next()
-                } else {
-                    self.daemon.audio_lab_signal.prev()
-                };
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SetAudioLabSignal(next_sig))
-                {
-                    let lbl = st.audio_lab_signal.label();
-                    self.sync_daemon_state(st);
-                    self.set_toast(format!("Signal: {lbl}"));
-                }
-            }
-            (SettingsTab::AudioLab, 1) => {
-                let cur_pos = self.smooth_pos_ms();
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SetAbLoopA(Some(cur_pos)))
-                {
-                    self.sync_daemon_state(st);
-                    self.set_toast(format!("Loop A: {}", format_ms(cur_pos)));
-                }
-            }
-            (SettingsTab::AudioLab, 2) => {
-                let cur_pos = self.smooth_pos_ms();
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SetAbLoopB(Some(cur_pos)))
-                {
-                    self.sync_daemon_state(st);
-                    self.set_toast(format!("Loop B: {}", format_ms(cur_pos)));
-                }
-            }
             (SettingsTab::AudioLab, 3) => {
-                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::ClearAbLoop) {
+                let next_rg = if dir >= 0 {
+                    self.daemon.replay_gain_mode.next()
+                } else {
+                    self.daemon.replay_gain_mode.prev()
+                };
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetReplayGainMode(next_rg)) {
+                    let lbl = st.replay_gain_mode.label();
                     self.sync_daemon_state(st);
-                    self.set_toast("A-B Loop Cleared");
+                    self.set_toast(format!("ReplayGain: {lbl}"));
                 }
             }
             (SettingsTab::AudioLab, 4) => {
-                if let Some(tid) = self.daemon.current_track_id {
-                    if let Ok(DaemonResponse::State(st)) =
-                        ipc.request(&ClientRequest::VerifyTrackIntegrity(tid))
-                    {
-                        let md5 = st
-                            .flac_md5_hex
-                            .clone()
-                            .unwrap_or_else(|| "N/A (Non-FLAC)".to_string());
-                        self.sync_daemon_state(st);
-                        self.set_toast(format!("MD5: {md5}"));
-                    }
+                let next_p = (self.daemon.preamp_db + if dir >= 0 { 0.5 } else { -0.5 }).clamp(-6.0, 6.0);
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetPreamp(next_p)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Preamp: {next_p:+.1} dB"));
                 }
             }
             (SettingsTab::AudioLab, 5) => {
-                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::RefreshDac) {
-                    let name = st.active_dac_name.clone();
+                let next_cf = if dir >= 0 {
+                    self.daemon.crossfeed.next()
+                } else {
+                    self.daemon.crossfeed.prev()
+                };
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetCrossfeed(next_cf)) {
+                    let lbl = st.crossfeed.label();
                     self.sync_daemon_state(st);
-                    self.set_toast(format!("Clean DAC Reset: {name}"));
+                    self.set_toast(format!("Crossfeed: {lbl}"));
                 }
             }
-            (SettingsTab::Appearance, 0) => {
-                self.theme = if dir >= 0 {
-                    self.theme.next()
+            (SettingsTab::AudioLab, 6) => {
+                let next_xf = if dir >= 0 {
+                    (self.daemon.crossfade_secs + 1) % 9
+                } else if self.daemon.crossfade_secs == 0 {
+                    8
                 } else {
-                    self.theme.prev()
+                    self.daemon.crossfade_secs - 1
                 };
-                self.backdrop_dirty = true;
-                self.set_toast(format!(
-                    "{}: {}",
-                    i18n::strings(self.language).theme_label,
-                    self.theme.label()
-                ));
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetCrossfadeSecs(next_xf)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(if next_xf == 0 {
+                        "Transition: Gapless".to_string()
+                    } else {
+                        format!("Crossfade: {next_xf}s")
+                    });
+                }
+            }
+
+            // 3. Appearance & Themes
+            (SettingsTab::Appearance, 0) => {
+                self.overlay = OverlayModal::Theme { row: self.theme.index() };
             }
             (SettingsTab::Appearance, 1) => {
                 self.backdrop_style = if dir >= 0 {
@@ -1343,19 +1442,170 @@ impl<'a> AppState<'a> {
                 ));
             }
             (SettingsTab::Appearance, 2) => {
-                self.lyrics_blur = if dir >= 0 {
-                    self.lyrics_blur.next()
-                } else {
-                    self.lyrics_blur.prev()
-                };
-                self.backdrop_dirty = true;
-                self.set_toast(format!(
-                    "{}: {}",
-                    i18n::strings(self.language).blur_label,
-                    self.lyrics_blur.label()
-                ));
+                let next_blur = (i16::from(self.ui_cfg.blur_intensity) + if dir >= 0 { 10 } else { -10 }).clamp(10, 100) as u8;
+                self.ui_cfg.blur_intensity = next_blur;
+                self.save_ui_settings();
+                self.set_toast(format!("Blur Intensity: {next_blur}%"));
             }
             (SettingsTab::Appearance, 3) => {
+                let next_dim = (i16::from(self.ui_cfg.backdrop_dimming) + if dir >= 0 { 5 } else { -5 }).clamp(10, 80) as u8;
+                self.ui_cfg.backdrop_dimming = next_dim;
+                self.save_ui_settings();
+                self.set_toast(format!("Backdrop Dimming: {next_dim}%"));
+            }
+            (SettingsTab::Appearance, 4) => {
+                self.np_mode = self.np_mode.next_enabled(self.ui_cfg.enabled_views_mask);
+                self.set_toast(format!("View: {}", self.np_mode.label()));
+            }
+            (SettingsTab::Appearance, 5) => {
+                self.ui_cfg.visualizer_style = (self.ui_cfg.visualizer_style + if dir >= 0 { 1 } else { 2 }) % 3;
+                self.save_ui_settings();
+                self.set_toast(format!(
+                    "Visualizer: {}",
+                    VisualizerStyle::from_u8(self.ui_cfg.visualizer_style).label()
+                ));
+            }
+            (SettingsTab::Appearance, 6) => {
+                let next_s = (i16::from(self.ui_cfg.visualizer_sens_db) + if dir >= 0 { 2 } else { -2 }).clamp(-12, 12) as i8;
+                self.ui_cfg.visualizer_sens_db = next_s;
+                self.save_ui_settings();
+                self.set_toast(format!("Visualizer Gain: {next_s:+} dB"));
+            }
+
+            // 4. Typography & Lyrics
+            (SettingsTab::Lyrics, 0) => {
+                let next_sc = (i16::from(self.ui_cfg.ui_font_scale) + if dir >= 0 { 5 } else { -5 }).clamp(85, 130) as u8;
+                self.ui_cfg.ui_font_scale = next_sc;
+                self.save_ui_settings();
+                self.set_toast(format!("UI Font Scale: {next_sc}%"));
+            }
+            (SettingsTab::Lyrics, 1) => {
+                let next_px = (self.ui_cfg.lyrics_font_px as i16 + if dir >= 0 { 2 } else { -2 }).clamp(24, 46) as u16;
+                self.ui_cfg.lyrics_font_px = next_px;
+                self.wrapped_cache_key = None;
+                self.save_ui_settings();
+                self.set_toast(format!("Lyrics Size: {next_px}px"));
+            }
+            (SettingsTab::Lyrics, 2) => {
+                let next_sp = (i16::from(self.ui_cfg.lyrics_line_spacing) + if dir >= 0 { 5 } else { -5 }).clamp(125, 165) as u8;
+                self.ui_cfg.lyrics_line_spacing = next_sp;
+                self.save_ui_settings();
+                self.set_toast(format!("Line Spacing: {:.2}x", f32::from(next_sp) / 100.0));
+            }
+            (SettingsTab::Lyrics, 3) => {
+                self.ui_cfg.lyrics_align_center = !self.ui_cfg.lyrics_align_center;
+                self.save_ui_settings();
+                self.set_toast(if self.ui_cfg.lyrics_align_center {
+                    "Lyrics Align: Center"
+                } else {
+                    "Lyrics Align: Left"
+                });
+            }
+            (SettingsTab::Lyrics, 4) => {
+                self.ui_cfg.word_pop_enabled = !self.ui_cfg.word_pop_enabled;
+                self.ui_cfg.word_sweep_enabled = self.ui_cfg.word_pop_enabled;
+                self.save_ui_settings();
+                self.set_toast(if self.ui_cfg.word_pop_enabled {
+                    "Spicy Word Sweep & Pop: ON"
+                } else {
+                    "Spicy Word Sweep & Pop: OFF"
+                });
+            }
+            (SettingsTab::Lyrics, 5) => {
+                self.ui_cfg.lyrics_source_mode = (self.ui_cfg.lyrics_source_mode + if dir >= 0 { 1 } else { 2 }) % 3;
+                self.ui_cfg.lyrics_auto_fetch = self.ui_cfg.lyrics_source_mode != 2;
+                self.save_ui_settings();
+                self.set_toast(match self.ui_cfg.lyrics_source_mode {
+                    0 => "Lyrics Source: lrc.red -> LRCLIB",
+                    1 => "Lyrics Source: LRCLIB Only",
+                    _ => "Lyrics Source: Offline Only",
+                });
+            }
+            (SettingsTab::Lyrics, 6) => {
+                let step = if dir >= 0 { 50_i64 } else { -50_i64 };
+                self.lyrics_offset_ms = (self.lyrics_offset_ms + step).clamp(-1000, 1000);
+                self.set_toast(format!("Lyrics Offset: {:+} ms", self.lyrics_offset_ms));
+            }
+
+            // 5. Library & Playback
+            (SettingsTab::PowerCool, 0) => {
+                if let Ok(DaemonResponse::Library(v)) = ipc.request(&ClientRequest::RescanLibrary) {
+                    self.tracks = v;
+                    self.loaded_lyrics_track = 0;
+                    self.rebuild_rows();
+                    self.set_toast(format!("Scanned {} tracks", self.tracks.len()));
+                }
+            }
+            (SettingsTab::PowerCool, 1) => {
+                let steps = [0_u16, 15, 30, 45, 60];
+                let cur_mins = self.daemon.sleep_remaining_secs.map_or(0, |s| (s / 60) as u16);
+                let cur_idx = steps.iter().position(|&m| m >= cur_mins).unwrap_or(0);
+                let nxt_idx = if dir >= 0 {
+                    (cur_idx + 1) % steps.len()
+                } else if cur_idx == 0 {
+                    steps.len() - 1
+                } else {
+                    cur_idx - 1
+                };
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetSleepTimerMins(steps[nxt_idx])) {
+                    self.sync_daemon_state(st);
+                }
+            }
+            (SettingsTab::PowerCool, 2) => {
+                let next_r = !self.daemon.resume_on_startup;
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetResumeOnStartup(next_r)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(if next_r { "Resume on Startup: ON" } else { "Resume on Startup: OFF" });
+                }
+            }
+            (SettingsTab::PowerCool, 3) => {
+                let next_b = !self.daemon.smart_shuffle_bias;
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetSmartShuffleBias(next_b)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(if next_b { "Smart Shuffle Bias: ON" } else { "Smart Shuffle Bias: OFF" });
+                }
+            }
+            (SettingsTab::PowerCool, 4) => {
+                let next_sig = if dir >= 0 {
+                    self.daemon.audio_lab_signal.next()
+                } else {
+                    self.daemon.audio_lab_signal.prev()
+                };
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetAudioLabSignal(next_sig)) {
+                    let lbl = st.audio_lab_signal.label();
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Audio Lab: {lbl}"));
+                }
+            }
+            (SettingsTab::PowerCool, 5) => {
+                self.eco_mode = !self.eco_mode;
+                self.set_toast(if self.eco_mode {
+                    "Eco/Cool Mode: ON (30fps)"
+                } else {
+                    "Eco/Cool Mode: OFF (60fps)"
+                });
+            }
+            (SettingsTab::PowerCool, 6) => {
+                let steps = [0_u16, 30, 60, 120];
+                let idx = steps.iter().position(|&s| s == self.auto_screen_off_secs).unwrap_or(0);
+                let nxt = if dir >= 0 {
+                    (idx + 1) % steps.len()
+                } else if idx == 0 {
+                    steps.len() - 1
+                } else {
+                    idx - 1
+                };
+                self.auto_screen_off_secs = steps[nxt];
+                self.save_ui_settings();
+                self.set_toast(if self.auto_screen_off_secs == 0 {
+                    "Auto Screen Off: Never".to_string()
+                } else {
+                    format!("Auto Screen Off: {}s", self.auto_screen_off_secs)
+                });
+            }
+
+            // 6. Controls & System
+            (SettingsTab::Controls, 0) => {
                 self.language = self.language.toggle();
                 self.save_ui_settings();
                 self.rebuild_rows();
@@ -1365,88 +1615,30 @@ impl<'a> AppState<'a> {
                     self.language.label()
                 ));
             }
-            (SettingsTab::Appearance, 4) => {
-                if let Ok(DaemonResponse::Library(v)) = ipc.request(&ClientRequest::RescanLibrary) {
-                    self.tracks = v;
-                    self.loaded_lyrics_track = 0;
-                    self.rebuild_rows();
-                    self.set_toast(format!("Scanned {} tracks", self.tracks.len()));
-                }
-            }
-            (SettingsTab::Lyrics, 0) => {
-                let step = if dir >= 0 { 50_i64 } else { -50_i64 };
-                self.lyrics_offset_ms = (self.lyrics_offset_ms + step).clamp(-1000, 1000);
-                self.set_toast(format!("Lyrics Offset: {:+} ms", self.lyrics_offset_ms));
-            }
-            (SettingsTab::Lyrics, 1) => {
-                self.np_mode = if self.np_mode == NowPlayingMode::FullscreenLyrics {
-                    NowPlayingMode::SplitView
-                } else {
-                    NowPlayingMode::FullscreenLyrics
-                };
-                self.set_toast(match self.np_mode {
-                    NowPlayingMode::FullscreenLyrics => "Lyrics View: Fullscreen",
-                    _ => "Lyrics View: Split View",
-                });
-            }
-            (SettingsTab::PowerCool, 0) => {
-                self.eco_mode = !self.eco_mode;
-                self.set_toast(if self.eco_mode {
-                    "Eco/Cool Mode: ON (30fps)"
-                } else {
-                    "Eco/Cool Mode: OFF (60fps)"
-                });
-            }
-            (SettingsTab::PowerCool, 1) => {
-                let steps = [0_u16, 30, 60, 120];
-                let idx = steps
-                    .iter()
-                    .position(|&s| s == self.auto_screen_off_secs)
-                    .unwrap_or(0);
-                let nxt = if dir >= 0 {
-                    (idx + 1) % steps.len()
-                } else if idx == 0 {
-                    steps.len() - 1
-                } else {
-                    idx - 1
-                };
-                self.auto_screen_off_secs = steps[nxt];
-                self.set_toast(if self.auto_screen_off_secs == 0 {
-                    "Auto Screen Off: Never".to_string()
-                } else {
-                    format!("Auto Screen Off: {}s", self.auto_screen_off_secs)
-                });
-            }
-            (SettingsTab::PowerCool, 2) => {
-                let steps = [0_u16, 15, 30, 45, 60];
-                let cur_mins = self
-                    .daemon
-                    .sleep_remaining_secs
-                    .map_or(0, |s| (s / 60) as u16);
-                let cur_idx = steps.iter().position(|&m| m >= cur_mins).unwrap_or(0);
-                let nxt_idx = if dir >= 0 {
-                    (cur_idx + 1) % steps.len()
-                } else if cur_idx == 0 {
-                    steps.len() - 1
-                } else {
-                    cur_idx - 1
-                };
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SetSleepTimerMins(steps[nxt_idx]))
-                {
-                    self.sync_daemon_state(st);
-                }
-            }
-            (SettingsTab::PowerCool, 3) => {
-                self.overlay = OverlayModal::None;
-                self.screen_off = true;
-            }
-            (SettingsTab::Controls, 0) => {
+            (SettingsTab::Controls, 1) => {
                 self.input_layout = self.input_layout.next();
                 self.set_toast(format!("Layout: {}", self.input_layout.label()));
             }
-            (SettingsTab::Controls, 1) => {
-                self.input_diag = String::from("Press any button on TrimUI Brick Pro...");
+            (SettingsTab::Controls, 2) => {
+                self.ui_cfg.haptic_level = (self.ui_cfg.haptic_level + if dir >= 0 { 1 } else { 2 }) % 3;
+                self.save_ui_settings();
+                self.set_toast(match self.ui_cfg.haptic_level {
+                    0 => "Haptic Feedback: Off",
+                    1 => "Haptic Feedback: Light",
+                    _ => "Haptic Feedback: Medium",
+                });
+            }
+            (SettingsTab::Controls, 3) => {
+                self.hold_locked = !self.hold_locked;
+                self.set_toast(if self.hold_locked { "HOLD Locked" } else { "HOLD Unlocked" });
+            }
+            (SettingsTab::Controls, 4) => {
+                self.overlay = OverlayModal::None;
+                self.screen_off = true;
+            }
+            (SettingsTab::Controls, 5) => {
+                let _ = ipc.request(&ClientRequest::Shutdown);
+                self.set_toast("Daemon stopped");
             }
             _ => {}
         }
@@ -1489,54 +1681,82 @@ impl<'a> AppState<'a> {
     }
 
     fn handle_theme_action(&mut self, act: ActionEvent, mut row: usize) {
-        const TOTAL_ROWS: usize = 6; // 0..4: ThemeId::ALL, 5: Lyrics Blur
+        let total = THEMES.len();
+        let cur_cat = THEMES.get(row).map_or(ThemeCategory::AdaptiveMinimalist, |t| t.category);
+        let cat_indices: Vec<usize> = THEMES
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.category == cur_cat)
+            .map(|(i, _)| i)
+            .collect();
+        let pos_in_cat = cat_indices.iter().position(|&i| i == row).unwrap_or(0);
+
         match act {
             ActionEvent::B | ActionEvent::X => {
                 self.overlay = OverlayModal::None;
                 return;
             }
+            ActionEvent::L1 | ActionEvent::R1 => {
+                let ci = ThemeCategory::ALL
+                    .iter()
+                    .position(|&c| c == cur_cat)
+                    .unwrap_or(0);
+                let next_ci = if act == ActionEvent::R1 {
+                    (ci + 1) % ThemeCategory::ALL.len()
+                } else {
+                    (ci + ThemeCategory::ALL.len() - 1) % ThemeCategory::ALL.len()
+                };
+                if let Some(&target_cat) = ThemeCategory::ALL.get(next_ci) {
+                    if let Some(first) = THEMES.iter().position(|t| t.category == target_cat) {
+                        row = first;
+                    }
+                }
+            }
+            ActionEvent::Left => {
+                if !cat_indices.is_empty() {
+                    let next_p = (pos_in_cat + cat_indices.len() - 1) % cat_indices.len();
+                    if let Some(&idx) = cat_indices.get(next_p) {
+                        row = idx;
+                    }
+                }
+            }
+            ActionEvent::Right => {
+                if !cat_indices.is_empty() {
+                    let next_p = (pos_in_cat + 1) % cat_indices.len();
+                    if let Some(&idx) = cat_indices.get(next_p) {
+                        row = idx;
+                    }
+                }
+            }
             ActionEvent::Up => {
-                row = if row == 0 { TOTAL_ROWS - 1 } else { row - 1 };
-                if let Some(&t) = ThemeId::ALL.get(row) {
-                    self.theme = t;
-                    self.backdrop_dirty = true;
+                if !cat_indices.is_empty() {
+                    let next_p = pos_in_cat.saturating_sub(3);
+                    if let Some(&idx) = cat_indices.get(next_p) {
+                        row = idx;
+                    }
                 }
             }
             ActionEvent::Down => {
-                row = (row + 1) % TOTAL_ROWS;
-                if let Some(&t) = ThemeId::ALL.get(row) {
-                    self.theme = t;
-                    self.backdrop_dirty = true;
-                }
-            }
-            ActionEvent::Left | ActionEvent::Right => {
-                if row == 5 {
-                    self.lyrics_blur = if act == ActionEvent::Right {
-                        self.lyrics_blur.next()
-                    } else {
-                        self.lyrics_blur.prev()
-                    };
-                    self.backdrop_dirty = true;
-                    self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                if !cat_indices.is_empty() {
+                    let next_p = (pos_in_cat + 3).min(cat_indices.len() - 1);
+                    if let Some(&idx) = cat_indices.get(next_p) {
+                        row = idx;
+                    }
                 }
             }
             ActionEvent::A => {
-                if row < 5 {
-                    if let Some(&t) = ThemeId::ALL.get(row) {
-                        self.theme = t;
-                        self.backdrop_dirty = true;
-                        self.set_toast(format!("Theme: {}", self.theme.label()));
-                    }
-                    self.overlay = OverlayModal::None;
-                    return;
-                }
-                self.lyrics_blur = self.lyrics_blur.next();
+                self.theme = ThemeId::from_index(row % total);
                 self.backdrop_dirty = true;
-                self.set_toast(format!("Lyrics Blur: {}", self.lyrics_blur.label()));
+                self.save_ui_settings();
+                self.set_toast(format!("Theme: {}", self.theme.label()));
+                self.overlay = OverlayModal::None;
+                return;
             }
             _ => {}
         }
-        self.overlay = OverlayModal::Theme { row };
+        self.theme = ThemeId::from_index(row % total);
+        self.backdrop_dirty = true;
+        self.overlay = OverlayModal::Theme { row: row % total };
     }
 
     fn handle_eq_action(&mut self, act: ActionEvent, mut row: usize, ipc: &mut IpcClient) {
@@ -2004,11 +2224,23 @@ impl<'a> AppState<'a> {
             animating = true;
         }
 
-        // Cassette rotation at 60fps when playing
+        // Cassette & Vinyl rotation + VU Ballistics at 60fps when playing
         if self.daemon.is_playing && self.np_mode == NowPlayingMode::Cassette {
             self.cassette_angle = (self.cassette_angle + f64::from(dt) * 1.8) % (2.0 * PI);
             animating = true;
         }
+        if self.daemon.is_playing && self.np_mode == NowPlayingMode::VinylTurntable {
+            // 33⅓ RPM = 3.49 rad/s
+            self.vinyl_angle = (self.vinyl_angle + f64::from(dt) * 3.49) % (2.0 * PI);
+            animating = true;
+        }
+        self.vu_ballistics.step(
+            dt,
+            self.daemon.vu_left_db,
+            self.daemon.vu_right_db,
+            self.daemon.vu_peak_l,
+            self.daemon.vu_peak_r,
+        );
 
         if self.screen == Screen::NowPlaying
             && !self.screen_off
@@ -2016,6 +2248,20 @@ impl<'a> AppState<'a> {
             && self.np_mode != NowPlayingMode::Cassette
         {
             self.orbital_time += dt;
+            animating = true;
+        }
+
+        if self.daemon.is_playing
+            && self.screen == Screen::NowPlaying
+            && matches!(
+                self.np_mode,
+                NowPlayingMode::VisualizerStudio
+                    | NowPlayingMode::DualAnalogVuMeter
+                    | NowPlayingMode::VinylTurntable
+                    | NowPlayingMode::Cassette
+                    | NowPlayingMode::AudiophileTelemetry
+            )
+        {
             animating = true;
         }
 
@@ -2594,13 +2840,91 @@ impl<'a> AppState<'a> {
         fonts: &mut FontEngine<'a>,
         icons: &mut IconSet<'a>,
     ) {
-        let is_full = self.np_mode == NowPlayingMode::FullscreenLyrics;
+        let is_full = matches!(
+            self.np_mode,
+            NowPlayingMode::FullscreenLyrics | NowPlayingMode::TheatreView
+        );
         self.render_orbital_backdrop(canvas, is_full);
 
         match self.np_mode {
             NowPlayingMode::SplitView => self.render_split_view(canvas, fonts, icons),
             NowPlayingMode::FullscreenLyrics => self.render_fullscreen_lyrics(canvas, fonts, icons),
+            NowPlayingMode::TheatreView => {
+                if let Some(tr) = self.current_track().cloned() {
+                    let th = self.theme.colors();
+                    let pos_ms = self.lyrics_pos_ms();
+                    let wake = self.theatre_wake_at.elapsed().as_secs() < 3;
+                    render_theatre_view(
+                        canvas,
+                        fonts,
+                        &self.cover,
+                        &tr,
+                        &self.lyrics,
+                        pos_ms,
+                        wake,
+                        &th,
+                    );
+                }
+            }
+            NowPlayingMode::VisualizerStudio => {
+                if let Some(tr) = self.current_track().cloned() {
+                    let th = self.theme.colors();
+                    let style = VisualizerStyle::from_u8(self.ui_cfg.visualizer_style);
+                    render_visualizer_studio(
+                        canvas,
+                        fonts,
+                        &self.cover,
+                        &tr,
+                        &self.daemon,
+                        style,
+                        self.ui_cfg.visualizer_sens_db,
+                        &th,
+                    );
+                }
+            }
+            NowPlayingMode::DualAnalogVuMeter => {
+                if let Some(tr) = self.current_track().cloned() {
+                    let th = self.theme.colors();
+                    render_dual_vu_meter(
+                        canvas,
+                        fonts,
+                        &tr,
+                        &self.daemon,
+                        self.vu_ballistics,
+                        &th,
+                    );
+                }
+            }
             NowPlayingMode::Cassette => self.render_cassette_mode(canvas, fonts, icons),
+            NowPlayingMode::VinylTurntable => {
+                if let Some(tr) = self.current_track().cloned() {
+                    let th = self.theme.colors();
+                    let pos_ms = self.smooth_pos_ms();
+                    render_vinyl_turntable(
+                        canvas,
+                        fonts,
+                        &self.cover,
+                        &tr,
+                        pos_ms,
+                        self.daemon.duration_ms,
+                        self.vinyl_angle,
+                        &th,
+                    );
+                }
+            }
+            NowPlayingMode::AudiophileTelemetry => {
+                if let Some(tr) = self.current_track().cloned() {
+                    let th = self.theme.colors();
+                    render_audiophile_telemetry(
+                        canvas,
+                        fonts,
+                        icons,
+                        &tr,
+                        &self.daemon,
+                        &th,
+                    );
+                }
+            }
         }
     }
 
@@ -3353,6 +3677,10 @@ impl<'a> AppState<'a> {
         );
 
         // Settings rows
+        let telemetry_desc = format!(
+            "xincedd CPU {:.1}% · RAM {:.1} MB (Confirm to stop)",
+            self.daemon.daemon_cpu_pct, self.daemon.daemon_ram_mb
+        );
         let rows_data: Vec<(&str, &str, String, Option<bool>)> = match cur_tab {
             SettingsTab::AudioDac => vec![
                 (
@@ -3363,7 +3691,7 @@ impl<'a> AppState<'a> {
                 ),
                 (
                     "Playback Mix Mode",
-                    "Exclusive direct hw:X,0 or Shared Game-Mix (dmix)",
+                    "Bit-Perfect Exclusive (hw:X,0) or Shared Game-Mix (dmix)",
                     self.daemon.mix_mode.label().to_string(),
                     None,
                 ),
@@ -3374,141 +3702,220 @@ impl<'a> AppState<'a> {
                     Some(self.daemon.bit_perfect),
                 ),
                 (
-                    "Output Gain Stage",
-                    "Low (-6dB IEM), Normal (0dB), High (+3dB High-Z)",
-                    self.daemon.gain_mode.label().to_string(),
-                    None,
-                ),
-                (
-                    "Bauer Crossfeed",
-                    "64-bit binaural speaker-like crossfeed for IEMs",
-                    self.daemon.crossfeed.label().to_string(),
-                    None,
-                ),
-                (
-                    "AutoEQ Profile (.txt)",
-                    "Oratory1990 / Squiglink profiles in eq_profiles/",
-                    self.daemon
-                        .active_autoeq
-                        .clone()
-                        .unwrap_or_else(|| "Off".to_string()),
-                    None,
-                ),
-            ],
-            SettingsTab::AudioLab => vec![
-                (
-                    "IEM / HP Test Generator",
-                    "Pink/White Noise, 20Hz-20kHz Sweep, L/R, Phase Check",
-                    self.daemon.audio_lab_signal.label().to_string(),
-                    None,
-                ),
-                (
-                    "A-B Loop Point A",
-                    "Press Confirm to mark loop start at current position",
-                    self.daemon
-                        .ab_loop_a_ms
-                        .map_or_else(|| "Unset".to_string(), format_ms),
-                    None,
-                ),
-                (
-                    "A-B Loop Point B",
-                    "Press Confirm to mark loop end at current position",
-                    self.daemon
-                        .ab_loop_b_ms
-                        .map_or_else(|| "Unset".to_string(), format_ms),
-                    None,
-                ),
-                (
-                    "Clear A-B Loop",
-                    "Disable seamless A-B section repeat",
-                    "Clear".to_string(),
-                    None,
-                ),
-                (
-                    "FLAC MD5 Checksum",
-                    "Verify embedded header audio integrity hash",
-                    self.daemon
-                        .flac_md5_hex
-                        .as_deref()
-                        .map_or_else(|| "Verify".to_string(), |s| s.chars().take(12).collect()),
-                    None,
-                ),
-                (
-                    "Reset / Clean Audio DAC",
-                    "Re-open ALSA hw stream, route Speaker/HP & flush (F2)",
+                    "Clean & Reset Audio DAC",
+                    "Flush ring buffer & re-open ALSA hardware stream (F2)",
                     "Reset Now".to_string(),
                     None,
                 ),
+                (
+                    "Sample Rate & Resampler",
+                    "Sinc High, Linear Fast, or Integer-Multiple Only",
+                    self.daemon.resampler_quality.label().to_string(),
+                    None,
+                ),
+                (
+                    "Dithering Mode",
+                    "None, TPDF (24/16-bit), or Noise Shaping",
+                    self.daemon.dither_mode.label().to_string(),
+                    None,
+                ),
+                (
+                    "Per-Device Profile Memory",
+                    "Remember safe volume & EQ per headphone / USB DAC",
+                    String::new(),
+                    Some(self.daemon.per_device_memory),
+                ),
             ],
-            SettingsTab::Appearance => {
-                let unit = match self.language {
-                    Language::En => "tracks",
-                    Language::Vi => "bài",
-                };
-                let (theme_desc, blur_desc, rescan_desc) = match self.language {
-                    Language::En => (
-                        "Violet, Dark AMOLED, Frutiger Aero, Aurora, Retro",
-                        "Gaussian blur depth behind synced lyrics",
-                        "Scan SD card / music folder for new songs & lyrics",
-                    ),
-                    Language::Vi => (
-                        "Violet, Dark AMOLED, Frutiger Aero, Aurora, Retro",
-                        "Độ mờ hậu cảnh khi xem lời bài hát",
-                        "Quét thẻ nhớ / thư mục nhạc tìm bài hát & lời mới",
-                    ),
-                };
+            SettingsTab::AudioLab => {
+                let idx = self.peq_selected_band.min(9);
+                let band = self
+                    .daemon
+                    .peq_bands
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(xinced_proto::PeqBandDto {
+                        freq_hz: 1000.0,
+                        gain_db: 0.0,
+                        q: 1.41,
+                    });
                 vec![
                     (
-                        s.theme_label,
-                        theme_desc,
-                        self.theme.label().to_string(),
+                        "10-Band PEQ Band Select",
+                        "Choose parametric EQ band (1..10) to adjust",
+                        format!("Band {} ({}Hz)", idx + 1, band.freq_hz as i32),
                         None,
                     ),
                     (
-                        s.backdrop_label,
-                        s.backdrop_desc,
-                        self.backdrop_style.label(self.language).to_string(),
+                        "PEQ Band Gain (-12..+12dB)",
+                        "Adjust selected band gain in 1.0 dB steps",
+                        format!("{:+.1} dB (Q {:.2})", band.gain_db, band.q),
                         None,
                     ),
                     (
-                        s.blur_label,
-                        blur_desc,
-                        self.lyrics_blur.label().to_string(),
+                        "AutoEQ Profile (.txt)",
+                        "Oratory1990 / Squiglink profiles in eq_profiles/",
+                        self.daemon.active_autoeq.clone().unwrap_or_else(|| "Off".to_string()),
                         None,
                     ),
                     (
-                        s.language_label,
-                        s.language_desc,
-                        self.language.label().to_string(),
+                        "ReplayGain Mode",
+                        "Volume normalization (Off / Track / Album)",
+                        self.daemon.replay_gain_mode.label().to_string(),
                         None,
                     ),
                     (
-                        s.rescan_label,
-                        rescan_desc,
-                        format!("{} {unit}", self.tracks.len()),
+                        "Preamp Gain (-6..+6 dB)",
+                        "Headroom before EQ & limiter stage",
+                        format!("{:+.1} dB", self.daemon.preamp_db),
+                        None,
+                    ),
+                    (
+                        "Bauer Crossfeed",
+                        "64-bit binaural speaker-like crossfeed for IEMs",
+                        self.daemon.crossfeed.label().to_string(),
+                        None,
+                    ),
+                    (
+                        "Track Transition",
+                        "Gapless playback or 1–8s smooth crossfade",
+                        if self.daemon.crossfade_secs == 0 {
+                            "Gapless".to_string()
+                        } else {
+                            format!("Crossfade {}s", self.daemon.crossfade_secs)
+                        },
                         None,
                     ),
                 ]
             }
+            SettingsTab::Appearance => vec![
+                (
+                    "Theme Gallery (51 Themes)",
+                    "6 curated categories with color swatches & live preview",
+                    self.theme.label().to_string(),
+                    None,
+                ),
+                (
+                    s.backdrop_label,
+                    s.backdrop_desc,
+                    self.backdrop_style.label(self.language).to_string(),
+                    None,
+                ),
+                (
+                    "Blur Intensity",
+                    "Cover art blur strength in Now Playing",
+                    format!("{}%", self.ui_cfg.blur_intensity),
+                    None,
+                ),
+                (
+                    "Backdrop Dimming",
+                    "Adaptive dark scrim intensity (10%–80%)",
+                    format!("{}%", self.ui_cfg.backdrop_dimming),
+                    None,
+                ),
+                (
+                    "Viewing Mode (Y Cycle)",
+                    "Switch across 8 Now Playing viewing modes",
+                    self.np_mode.label().to_string(),
+                    None,
+                ),
+                (
+                    "Visualizer Style",
+                    "Spectrum Bars, Oscilloscope Wave, or Radial Halo",
+                    VisualizerStyle::from_u8(self.ui_cfg.visualizer_style).label().to_string(),
+                    None,
+                ),
+                (
+                    "Visualizer Sensitivity",
+                    "FFT gain adjustment (-12 dB to +12 dB)",
+                    format!("{:+} dB", self.ui_cfg.visualizer_sens_db),
+                    None,
+                ),
+            ],
             SettingsTab::Lyrics => vec![
+                (
+                    "Global UI Font Scale",
+                    "Scale interface typography (85%–130%)",
+                    format!("{}%", self.ui_cfg.ui_font_scale),
+                    None,
+                ),
+                (
+                    "Lyrics Font Size",
+                    "Synced lyrics size (24px–46px)",
+                    format!("{}px", self.ui_cfg.lyrics_font_px),
+                    None,
+                ),
+                (
+                    "Lyrics Line Spacing",
+                    "Vertical line spacing (1.25x–1.65x)",
+                    format!("{:.2}x", f32::from(self.ui_cfg.lyrics_line_spacing) / 100.0),
+                    None,
+                ),
+                (
+                    "Lyrics Alignment",
+                    "Left-aligned or Centered Spicy Lyrics",
+                    if self.ui_cfg.lyrics_align_center {
+                        "Center".to_string()
+                    } else {
+                        "Left".to_string()
+                    },
+                    None,
+                ),
+                (
+                    "Spicy Word Sweep & Pop",
+                    "Word-by-word sweep & 1.04x active word pop",
+                    String::new(),
+                    Some(self.ui_cfg.word_pop_enabled),
+                ),
+                (
+                    "Lyrics Auto-Fetch Source",
+                    "Online fetch priority (lrc.red / LRCLIB / Offline)",
+                    match self.ui_cfg.lyrics_source_mode {
+                        0 => "lrc.red -> LRCLIB".to_string(),
+                        1 => "LRCLIB Only".to_string(),
+                        _ => "Offline Only".to_string(),
+                    },
+                    None,
+                ),
                 (
                     "Lyrics Timing Offset",
                     "Shift synced lyrics ahead or behind playback",
                     format!("{:+} ms", self.lyrics_offset_ms),
                     None,
                 ),
-                (
-                    "Lyrics Screen Layout",
-                    "Split art + lyrics or edge-to-edge Fullscreen",
-                    if self.np_mode == NowPlayingMode::FullscreenLyrics {
-                        "Fullscreen".to_string()
-                    } else {
-                        "Split View".to_string()
-                    },
-                    None,
-                ),
             ],
             SettingsTab::PowerCool => vec![
+                (
+                    s.rescan_label,
+                    "Scan SD card / music folder for new songs & lyrics",
+                    format!("{} tracks", self.tracks.len()),
+                    None,
+                ),
+                (
+                    "Sleep Timer",
+                    "Gentle 5s fade-out and pause when timer expires",
+                    self.daemon
+                        .sleep_remaining_secs
+                        .map_or_else(|| "Off".to_string(), |s| format!("{}m", (s + 59) / 60)),
+                    None,
+                ),
+                (
+                    "Resume on Startup",
+                    "Restore last played track & position on launch",
+                    String::new(),
+                    Some(self.daemon.resume_on_startup),
+                ),
+                (
+                    "Smart Shuffle Bias",
+                    "Prefer unplayed / favorite tracks when shuffling",
+                    String::new(),
+                    Some(self.daemon.smart_shuffle_bias),
+                ),
+                (
+                    "Audio Lab (Headphone Tester)",
+                    "Pink/White Noise, 20Hz-20kHz Sweep, L/R, Phase",
+                    self.daemon.audio_lab_signal.label().to_string(),
+                    None,
+                ),
                 (
                     "Eco / Cool Mode",
                     "30fps UI & low CPU/GPU heat during playback",
@@ -3525,22 +3932,14 @@ impl<'a> AppState<'a> {
                     },
                     None,
                 ),
-                (
-                    "Sleep Timer",
-                    "Gentle 5s fade-out and pause when timer expires",
-                    self.daemon
-                        .sleep_remaining_secs
-                        .map_or_else(|| "Off".to_string(), |s| format!("{}m", (s + 59) / 60)),
-                    None,
-                ),
-                (
-                    "Screen Off Now",
-                    "Turn off display backlight while audio continues playing",
-                    "Blank".to_string(),
-                    None,
-                ),
             ],
             SettingsTab::Controls => vec![
+                (
+                    s.language_label,
+                    s.language_desc,
+                    self.language.label().to_string(),
+                    None,
+                ),
                 (
                     "Gamepad Button Layout",
                     "TrimUI Brick Pro raw hardware or PC/Xbox swap",
@@ -3548,23 +3947,45 @@ impl<'a> AppState<'a> {
                     None,
                 ),
                 (
-                    "Button Diagnostic (Live)",
-                    &self.input_diag,
-                    "Ready".to_string(),
+                    "Haptic Feedback",
+                    "Tactile rumble on button press (Off / Light / Medium)",
+                    match self.ui_cfg.haptic_level {
+                        0 => "Off".to_string(),
+                        1 => "Light".to_string(),
+                        _ => "Medium".to_string(),
+                    },
+                    None,
+                ),
+                (
+                    "Key Hold Mode",
+                    "Lock buttons to prevent pocket presses (F3 / H)",
+                    String::new(),
+                    Some(self.hold_locked),
+                ),
+                (
+                    "Screen Off Now",
+                    "Turn off display backlight while audio continues",
+                    "Blank".to_string(),
+                    None,
+                ),
+                (
+                    "Daemon Telemetry / Stop",
+                    telemetry_desc.as_str(),
+                    "Stop Daemon".to_string(),
                     None,
                 ),
             ],
         };
 
         for (i, (title, desc, val, toggle_opt)) in rows_data.iter().enumerate() {
-            let ry = my + 148 + i as i32 * 56;
+            let ry = my + 142 + i as i32 * 52;
             let sel = i == row;
             fill_rounded_rect_aa(
                 canvas,
                 rx,
                 ry,
                 rw,
-                48,
+                46,
                 10,
                 if sel { th.bg_card } else { th.pill_bg },
             );
@@ -3633,95 +4054,124 @@ impl<'a> AppState<'a> {
 
     fn render_theme_modal(&mut self, canvas: &mut Canvas<Window>, fonts: &mut FontEngine<'a>, row: usize) {
         let th = self.theme.colors();
-        canvas.set_draw_color(Color::RGBA(0, 0, 0, 160));
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 145));
         let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
 
-        let mx = 262;
-        let my = 130;
-        let mw = 500;
-        let mh = 440;
-        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 16, th.bg_elevated);
-        draw_rounded_border(canvas, mx, my, mw, mh, 16, th.border_subtle);
+        let mx = 82;
+        let my = 84;
+        let mw = 860;
+        let mh = 590;
+        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 18, th.bg_elevated);
+        draw_rounded_border(canvas, mx, my, mw, mh, 18, th.border_subtle);
 
-        fonts.draw_text(
-            canvas,
-            FontFace::InterBold,
-            24,
-            "Theme & Lyrics Blur",
-            mx + 28,
-            my + 22,
-            th.text_primary,
-        );
-        fonts.draw_text(
-            canvas,
-            FontFace::InterRegular,
-            13,
-            "Click or use D-Pad to preview and apply",
-            mx + 28,
-            my + 52,
-            th.text_muted,
-        );
+        let cur_def = THEMES.get(row).copied().unwrap_or(THEMES[0]);
+        let cur_cat = cur_def.category;
+        let header = match self.language {
+            Language::En => format!("Theme Gallery (51 Curated) · {}", cur_def.name),
+            Language::Vi => format!("Bộ sưu tập 51 Chủ đề · {}", cur_def.name),
+        };
+        fonts.draw_text(canvas, FontFace::InterBold, 22, &header, mx + 26, my + 20, th.text_primary);
 
-        for (i, t) in ThemeId::ALL.iter().enumerate() {
-            let ry = my + 82 + i as i32 * 52;
-            let sel = i == row;
-            let active = *t == self.theme;
-            if sel {
-                fill_rounded_rect_aa(canvas, mx + 20, ry, mw - 40, 44, 10, th.bg_card);
-                draw_rounded_border(canvas, mx + 20, ry, mw - 40, 44, 10, th.border_subtle);
-            }
-            let tc = t.colors();
-            fill_rounded_rect_aa(canvas, mx + 34, ry + 11, 22, 22, 6, tc.bg_base);
-            draw_rounded_border(canvas, mx + 34, ry + 11, 22, 22, 6, th.border_subtle);
-            fill_rounded_rect_aa(canvas, mx + 62, ry + 11, 22, 22, 6, tc.accent);
-            fill_rounded_rect_aa(canvas, mx + 90, ry + 11, 22, 22, 6, tc.accent_secondary);
-
-            fonts.draw_text(
+        // 6 Category Pills
+        let mut cx = mx + 24;
+        for cat in ThemeCategory::ALL {
+            let lbl = match self.language {
+                Language::En => cat.label_en(),
+                Language::Vi => cat.label_vi(),
+            };
+            let pw = fonts.measure_width(FontFace::InterSemiBold, 11.5, lbl) as i32 + 18;
+            let active_cat = cat == cur_cat;
+            fill_rounded_rect_aa(
+                canvas,
+                cx,
+                my + 58,
+                pw,
+                26,
+                13,
+                if active_cat { th.accent } else { th.pill_bg },
+            );
+            fonts.draw_text_centered_y(
                 canvas,
                 FontFace::InterSemiBold,
-                16,
-                t.label(),
-                mx + 128,
-                ry + 12,
-                if sel || active { th.text_primary } else { th.text_muted },
+                11,
+                lbl,
+                cx + 9,
+                my + 58,
+                26,
+                if active_cat { th.bg_base } else { th.text_muted },
             );
-            if active {
+            cx += pw + 8;
+        }
+
+        // 3-column Color Swatch Card grid for the active category
+        let cat_items: Vec<(usize, crate::themes_registry::ThemeDef)> = THEMES
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, t)| t.category == cur_cat)
+            .collect();
+
+        let card_w = 258;
+        let card_h = 92;
+        let gap_x = 16;
+        let gap_y = 14;
+        for (slot, (idx, tdef)) in cat_items.iter().enumerate() {
+            let col_i = (slot % 3) as i32;
+            let row_i = (slot / 3) as i32;
+            let x = mx + 26 + col_i * (card_w + gap_x);
+            let y = my + 102 + row_i * (card_h + gap_y);
+            if y + card_h > my + mh - 42 {
+                break;
+            }
+            let sel = *idx == row;
+            let tc = tdef.to_theme_colors();
+            fill_rounded_rect_aa(canvas, x, y, card_w, card_h, 12, tc.bg_base);
+            draw_rounded_border(
+                canvas,
+                x,
+                y,
+                card_w,
+                card_h,
+                12,
+                if sel { th.accent } else { th.border_subtle },
+            );
+            if sel {
+                draw_rounded_border(canvas, x - 1, y - 1, card_w + 2, card_h + 2, 13, th.accent);
+            }
+
+            // Swatch dots (bg_elevated, text_primary, accent, accent_secondary)
+            fill_rounded_rect_aa(canvas, x + 14, y + 14, 24, 24, 6, tc.bg_elevated);
+            fill_rounded_rect_aa(canvas, x + 44, y + 14, 24, 24, 6, tc.accent);
+            fill_rounded_rect_aa(canvas, x + 74, y + 14, 24, 24, 6, tc.accent_secondary);
+            fill_rounded_rect_aa(canvas, x + 104, y + 14, 24, 24, 6, tc.text_primary);
+
+            if sel {
                 fonts.draw_text(
                     canvas,
                     FontFace::JetBrainsMono,
-                    12,
+                    10,
                     "ACTIVE",
-                    mx + mw - 92,
-                    ry + 14,
-                    th.accent,
+                    x + card_w - 58,
+                    y + 18,
+                    tc.accent,
                 );
             }
+            fonts.draw_text(
+                canvas,
+                FontFace::InterSemiBold,
+                14,
+                tdef.name,
+                x + 14,
+                y + 52,
+                tc.text_primary,
+            );
         }
 
-        let blur_ry = my + 82 + 5 * 52;
-        let blur_sel = row == 5;
-        if blur_sel {
-            fill_rounded_rect_aa(canvas, mx + 20, blur_ry, mw - 40, 44, 10, th.bg_card);
-            draw_rounded_border(canvas, mx + 20, blur_ry, mw - 40, 44, 10, th.border_subtle);
-        }
-        fonts.draw_text(
-            canvas,
-            FontFace::InterSemiBold,
-            16,
-            "Fullscreen Lyrics Blur",
-            mx + 34,
-            blur_ry + 12,
-            if blur_sel { th.text_primary } else { th.text_muted },
-        );
-        fonts.draw_text(
-            canvas,
-            FontFace::JetBrainsMono,
-            14,
-            self.lyrics_blur.label(),
-            mx + mw - 110,
-            blur_ry + 13,
-            th.accent,
-        );
+        let hint = match self.language {
+            Language::En => "[L1/R1] Category   [D-Pad] Live Preview   [A/Z] Apply & Save   [B/X] Close",
+            Language::Vi => "[L1/R1] Nhóm màu   [D-Pad] Xem trước trực tiếp   [A/Z] Lưu & Áp dụng   [B/X] Đóng",
+        };
+        fonts.draw_text(canvas, FontFace::InterRegular, 12, hint, mx + 26, my + mh - 30, th.text_muted);
     }
 
     fn render_eq_modal(&mut self, canvas: &mut Canvas<Window>, fonts: &mut FontEngine<'a>, row: usize) {
@@ -3967,6 +4417,13 @@ impl<'a> AppState<'a> {
     }
 
     fn render_keycap_hint_bar(&mut self, canvas: &mut Canvas<Window>, fonts: &mut FontEngine<'a>) {
+        if self.screen == Screen::NowPlaying
+            && self.np_mode == NowPlayingMode::TheatreView
+            && matches!(self.overlay, OverlayModal::None)
+            && self.theatre_wake_at.elapsed().as_secs() >= 3
+        {
+            return;
+        }
         let th = self.theme.colors();
         let idle = self.last_input_at.elapsed().as_secs_f32();
         let alpha: u8 = if idle > 3.0 { 48 } else { 132 };
@@ -4088,8 +4545,10 @@ fn draw_cassette_reel(
 
 const fn lyric_pane_layout(mode: NowPlayingMode) -> (i32, i32, i32, i32, u16, i32, i32) {
     match mode {
-        NowPlayingMode::FullscreenLyrics => (96, 86, WIN_W - 192, 620, 34, 48, 26),
-        NowPlayingMode::SplitView | NowPlayingMode::Cassette => (432, 76, 540, 620, 26, 38, 20),
+        NowPlayingMode::FullscreenLyrics | NowPlayingMode::TheatreView => {
+            (96, 86, WIN_W - 192, 620, 34, 48, 26)
+        }
+        _ => (432, 76, 540, 620, 26, 38, 20),
     }
 }
 

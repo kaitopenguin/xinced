@@ -38,8 +38,9 @@
   - Hot-plug detection for both USB-C DACs (`/proc/asound/cards`) and 3.5mm headphones (`/sys/class/switch`, `extcon`), automatically routing Allwinner A133P ALSA mixer paths (`External Speaker Switch`, `LINEOUT Switch`, `Headphone`).
   - **Clean DAC / Bit-Perfect Mode:** Unity-gain playback with EQ/ReplayGain/limiter bypass, zero-fill ring buffer flush on stop/seek, and `F2` quick ALSA stream reset.
 - **Synced Lyrics & Spicy Backdrop:** Supports word-synced `.ttml`, enhanced `.elrc`, and `.lrc` with `1.04×` word-sweep pop, `64×64` dual-layer orbital blurred cover-art motion + Adaptive Luminance Scrim (`Spicy Blurred Motion`, `Static Ambient Tint`, `Solid Theme Color`), and live timing offset `-1000..+1000 ms`.
+- **8 Now Playing Viewing Modes:** `Split View`, `Only Lyrics`, `Theatre View`, `Visualizer Studio` (64-band FFT Spectrum Bars / Oscilloscope Wave / Radial Halo), `Dual Analog VU Meter` (ballistic needles + `PEAK` LEDs), `Walkman Cassette Tape`, `Vinyl Turntable` (33⅓ RPM + progress tonearm), and `Audiophile Telemetry`.
 - **Thermal & Battery Friendly:** Eco/Cool 30fps frame pacing, automatic CPU governor scaling, and Linux display backlight blanking (`Auto Screen Off` / `Screen Off Now`) while keeping audio alive.
-- **Bilingual UI & Liner-Inspired Design:** Instant zero-allocation **English / Tiếng Việt** language switching (persisted to `settings.toml`), 5 color themes (`Violet`, `Dark AMOLED`, `Frutiger Aero`, `Aurora`, `Retro`), 10-band 64-bit AutoEQ/DSP, and a 2-column Settings modal with live raw button diagnostics.
+- **51 Curated Themes & Bilingual UI:** Instant zero-allocation **English / Tiếng Việt** language switching (persisted to `settings.toml`), **51 themes across 6 design categories** with a live-preview Swatch Gallery, 10-band 64-bit Parametric EQ / AutoEQ, and 6 interactive Settings tabs.
 
 ---
 

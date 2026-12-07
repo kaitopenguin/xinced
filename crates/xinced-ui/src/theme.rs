@@ -16,151 +16,78 @@ pub const ACCENT_AMBER: Color = Color::RGB(217, 119, 6); // #D97706 Hi-Res Metal
 pub const PILL_BG: Color = Color::RGBA(255, 255, 255, 18); // 0.07
 pub const TRACK_BG: Color = Color::RGBA(255, 255, 255, 36); // 0.14
 
+use crate::themes_registry::{find_theme_index, ThemeDef, THEMES};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeId {
-    Violet,
-    DarkAmoled,
-    FrutigerAero,
-    Aurora,
-    Retro,
+pub struct ThemeId(pub usize);
+
+const fn make_all_theme_ids() -> [ThemeId; 51] {
+    let mut arr = [ThemeId(0); 51];
+    let mut i = 0;
+    while i < 51 {
+        arr[i] = ThemeId(i);
+        i += 1;
+    }
+    arr
+}
+
+impl Default for ThemeId {
+    fn default() -> Self {
+        Self(0)
+    }
 }
 
 impl ThemeId {
-    pub const ALL: [Self; 5] = [
-        Self::Violet,
-        Self::DarkAmoled,
-        Self::FrutigerAero,
-        Self::Aurora,
-        Self::Retro,
-    ];
+    pub const Violet: Self = Self(0);
+    pub const DarkAmoled: Self = Self(3);
+    pub const FrutigerAero: Self = Self(4);
+    pub const Aurora: Self = Self(46);
+    pub const Retro: Self = Self(8);
+    pub const ALL: [Self; 51] = make_all_theme_ids();
+
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        Self(idx % THEMES.len())
+    }
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 % THEMES.len()
+    }
+
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Self {
+        Self(find_theme_index(slug).unwrap_or(0))
+    }
+
+    #[must_use]
+    pub const fn def(self) -> ThemeDef {
+        THEMES[self.0 % THEMES.len()]
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        self.def().slug
+    }
 
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Violet => "Violet",
-            Self::DarkAmoled => "Dark AMOLED",
-            Self::FrutigerAero => "Frutiger Aero",
-            Self::Aurora => "Aurora",
-            Self::Retro => "Retro",
-        }
+        self.def().name
     }
 
     #[must_use]
     pub const fn next(self) -> Self {
-        match self {
-            Self::Violet => Self::DarkAmoled,
-            Self::DarkAmoled => Self::FrutigerAero,
-            Self::FrutigerAero => Self::Aurora,
-            Self::Aurora => Self::Retro,
-            Self::Retro => Self::Violet,
-        }
+        Self((self.0 + 1) % THEMES.len())
     }
 
     #[must_use]
     pub const fn prev(self) -> Self {
-        match self {
-            Self::Violet => Self::Retro,
-            Self::DarkAmoled => Self::Violet,
-            Self::FrutigerAero => Self::DarkAmoled,
-            Self::Aurora => Self::FrutigerAero,
-            Self::Retro => Self::Aurora,
-        }
+        Self((self.0 + THEMES.len() - 1) % THEMES.len())
     }
 
     #[must_use]
     pub const fn colors(self) -> ThemeColors {
-        match self {
-            Self::Violet => ThemeColors {
-                bg_base: Color::RGB(12, 13, 16),
-                bg_elevated: Color::RGB(22, 23, 28),
-                bg_card: Color::RGB(32, 34, 42),
-                rail_bg: Color::RGBA(10, 10, 14, 224),
-                mini_bg: Color::RGBA(18, 19, 24, 242),
-                text_primary: Color::RGB(248, 250, 252),
-                text_muted: Color::RGBA(248, 250, 252, 170),
-                text_dim: Color::RGBA(255, 255, 255, 76),
-                accent: Color::RGB(140, 122, 245),
-                accent_secondary: Color::RGB(56, 189, 248),
-                pill_bg: Color::RGBA(255, 255, 255, 20),
-                row_select_bg: Color::RGBA(255, 255, 255, 18),
-                track_bg: Color::RGBA(255, 255, 255, 38),
-                border_subtle: Color::RGBA(255, 255, 255, 20),
-                backdrop_tint: [30.0, 22.0, 56.0],
-                is_glass: false,
-            },
-            Self::DarkAmoled => ThemeColors {
-                bg_base: Color::RGB(0, 0, 0),
-                bg_elevated: Color::RGB(10, 10, 12),
-                bg_card: Color::RGB(18, 18, 22),
-                rail_bg: Color::RGBA(0, 0, 0, 250),
-                mini_bg: Color::RGBA(6, 6, 8, 250),
-                text_primary: Color::RGB(255, 255, 255),
-                text_muted: Color::RGBA(235, 240, 248, 165),
-                text_dim: Color::RGBA(255, 255, 255, 68),
-                accent: Color::RGB(168, 150, 255),
-                accent_secondary: Color::RGB(34, 211, 238),
-                pill_bg: Color::RGBA(255, 255, 255, 18),
-                row_select_bg: Color::RGBA(255, 255, 255, 14),
-                track_bg: Color::RGBA(255, 255, 255, 36),
-                border_subtle: Color::RGBA(255, 255, 255, 24),
-                backdrop_tint: [0.0, 0.0, 0.0],
-                is_glass: false,
-            },
-            Self::FrutigerAero => ThemeColors {
-                bg_base: Color::RGB(9, 44, 74),
-                bg_elevated: Color::RGB(16, 64, 102),
-                bg_card: Color::RGB(24, 86, 130),
-                rail_bg: Color::RGBA(10, 48, 80, 220),
-                mini_bg: Color::RGBA(14, 58, 94, 234),
-                text_primary: Color::RGB(246, 253, 255),
-                text_muted: Color::RGBA(224, 248, 255, 196),
-                text_dim: Color::RGBA(224, 248, 255, 102),
-                accent: Color::RGB(56, 218, 255),
-                accent_secondary: Color::RGB(52, 211, 153),
-                pill_bg: Color::RGBA(255, 255, 255, 36),
-                row_select_bg: Color::RGBA(140, 235, 255, 38),
-                track_bg: Color::RGBA(255, 255, 255, 58),
-                border_subtle: Color::RGBA(205, 245, 255, 62),
-                backdrop_tint: [14.0, 96.0, 148.0],
-                is_glass: true,
-            },
-            Self::Aurora => ThemeColors {
-                bg_base: Color::RGB(7, 13, 20),
-                bg_elevated: Color::RGB(12, 22, 32),
-                bg_card: Color::RGB(18, 34, 46),
-                rail_bg: Color::RGBA(6, 11, 18, 225),
-                mini_bg: Color::RGBA(10, 18, 28, 242),
-                text_primary: Color::RGB(240, 253, 250),
-                text_muted: Color::RGBA(204, 245, 238, 178),
-                text_dim: Color::RGBA(200, 245, 238, 80),
-                accent: Color::RGB(45, 212, 191),
-                accent_secondary: Color::RGB(129, 140, 248),
-                pill_bg: Color::RGBA(45, 212, 191, 26),
-                row_select_bg: Color::RGBA(45, 212, 191, 24),
-                track_bg: Color::RGBA(255, 255, 255, 42),
-                border_subtle: Color::RGBA(45, 212, 191, 34),
-                backdrop_tint: [14.0, 56.0, 52.0],
-                is_glass: false,
-            },
-            Self::Retro => ThemeColors {
-                bg_base: Color::RGB(20, 16, 13),
-                bg_elevated: Color::RGB(30, 24, 19),
-                bg_card: Color::RGB(44, 34, 26),
-                rail_bg: Color::RGBA(15, 12, 10, 232),
-                mini_bg: Color::RGBA(26, 20, 16, 244),
-                text_primary: Color::RGB(254, 243, 199),
-                text_muted: Color::RGBA(253, 230, 138, 172),
-                text_dim: Color::RGBA(253, 230, 138, 82),
-                accent: Color::RGB(245, 158, 11),
-                accent_secondary: Color::RGB(251, 113, 133),
-                pill_bg: Color::RGBA(251, 191, 36, 24),
-                row_select_bg: Color::RGBA(245, 158, 11, 26),
-                track_bg: Color::RGBA(253, 230, 138, 44),
-                border_subtle: Color::RGBA(251, 191, 36, 36),
-                backdrop_tint: [58.0, 36.0, 16.0],
-                is_glass: false,
-            },
-        }
+        self.def().to_theme_colors()
     }
 }
 
