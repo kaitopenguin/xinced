@@ -295,32 +295,48 @@ pub fn render_panel<'a>(
         };
 
         if btn.round {
-            let tw = fonts.measure_width(FontFace::InterBold, 16.0, btn.label) as i32;
-            let tx = btn.rect.x() + (btn.rect.width() as i32 - tw) / 2;
-            let ty = btn.rect.y() + 13;
-            fonts.draw_text(canvas, FontFace::InterBold, 16, btn.label, tx, ty, text_col);
+            fonts.draw_text_centered_xy(
+                canvas,
+                FontFace::InterBold,
+                16,
+                btn.label,
+                btn.rect.x(),
+                btn.rect.y(),
+                btn.rect.width() as i32,
+                btn.rect.height() as i32,
+                text_col,
+            );
         } else if btn.sublabel.is_empty() {
-            let tw = fonts.measure_width(FontFace::InterBold, 15.0, btn.label) as i32;
-            let tx = btn.rect.x() + (btn.rect.width() as i32 - tw) / 2;
-            let ty = btn.rect.y() + (btn.rect.height() as i32 - 18) / 2;
-            fonts.draw_text(canvas, FontFace::InterBold, 15, btn.label, tx, ty, text_col);
+            fonts.draw_text_centered_xy(
+                canvas,
+                FontFace::InterBold,
+                15,
+                btn.label,
+                btn.rect.x(),
+                btn.rect.y(),
+                btn.rect.width() as i32,
+                btn.rect.height() as i32,
+                text_col,
+            );
         } else {
-            fonts.draw_text(
+            fonts.draw_text_centered_y(
                 canvas,
                 FontFace::InterSemiBold,
                 13,
                 btn.label,
                 btn.rect.x() + 12,
-                btn.rect.y() + 6,
+                btn.rect.y() + 4,
+                18,
                 text_col,
             );
-            fonts.draw_text(
+            fonts.draw_text_centered_y(
                 canvas,
                 FontFace::InterRegular,
                 11,
                 btn.sublabel,
                 btn.rect.x() + 12,
-                btn.rect.y() + 23,
+                btn.rect.y() + 22,
+                17,
                 if is_pressed || is_hold_active {
                     Color::RGB(20, 22, 28)
                 } else {

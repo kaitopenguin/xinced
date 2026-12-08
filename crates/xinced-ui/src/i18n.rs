@@ -104,10 +104,98 @@ impl BackdropStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CassetteFinish {
+    #[default]
+    SmokedTranslucent,
+    BrushedSilverLabel,
+}
+
+impl CassetteFinish {
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::SmokedTranslucent => Self::BrushedSilverLabel,
+            Self::BrushedSilverLabel => Self::SmokedTranslucent,
+        }
+    }
+
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::SmokedTranslucent => "smoked",
+            Self::BrushedSilverLabel => "brushed_silver",
+        }
+    }
+
+    #[must_use]
+    pub fn from_code(s: &str) -> Self {
+        match s.trim() {
+            "brushed_silver" => Self::BrushedSilverLabel,
+            _ => Self::SmokedTranslucent,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, Self::SmokedTranslucent) => "Smoked Translucent",
+            (Language::En, Self::BrushedSilverLabel) => "Brushed Silver Label",
+            (Language::Vi, Self::SmokedTranslucent) => "Nhựa khói trong suốt",
+            (Language::Vi, Self::BrushedSilverLabel) => "Nhãn kim loại xước bạc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscStyle {
+    #[default]
+    FullBleedAlbum,
+    ClassicBlackVinyl,
+}
+
+impl DiscStyle {
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::FullBleedAlbum => Self::ClassicBlackVinyl,
+            Self::ClassicBlackVinyl => Self::FullBleedAlbum,
+        }
+    }
+
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::FullBleedAlbum => "full_bleed",
+            Self::ClassicBlackVinyl => "classic_vinyl",
+        }
+    }
+
+    #[must_use]
+    pub fn from_code(s: &str) -> Self {
+        match s.trim() {
+            "classic_vinyl" => Self::ClassicBlackVinyl,
+            _ => Self::FullBleedAlbum,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, Self::FullBleedAlbum) => "Full-Bleed Album Disc",
+            (Language::En, Self::ClassicBlackVinyl) => "Classic Black Vinyl",
+            (Language::Vi, Self::FullBleedAlbum) => "Đĩa bìa Album tràn viền",
+            (Language::Vi, Self::ClassicBlackVinyl) => "Đĩa than đen cổ điển",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UiSettings {
     pub language: Language,
     pub backdrop_style: BackdropStyle,
+    pub cassette_finish: CassetteFinish,
+    pub disc_style: DiscStyle,
     pub theme_slug: String,
     pub blur_intensity: u8,
     pub backdrop_dimming: u8,
@@ -131,9 +219,11 @@ impl Default for UiSettings {
         Self {
             language: Language::detect_system(),
             backdrop_style: BackdropStyle::SpicyBlurredMotion,
+            cassette_finish: CassetteFinish::SmokedTranslucent,
+            disc_style: DiscStyle::FullBleedAlbum,
             theme_slug: String::from("liner-editorial"),
             blur_intensity: 70,
-            backdrop_dimming: 45,
+            backdrop_dimming: 55,
             enabled_views_mask: 0xFF,
             visualizer_style: 0,
             visualizer_sens_db: 0,
@@ -189,6 +279,8 @@ impl UiSettings {
                             };
                         }
                         "backdrop_style" => s.backdrop_style = BackdropStyle::from_code(val),
+                        "cassette_finish" => s.cassette_finish = CassetteFinish::from_code(val),
+                        "disc_style" => s.disc_style = DiscStyle::from_code(val),
                         "theme_slug" if !val.is_empty() => s.theme_slug = val.to_string(),
                         "blur_intensity" => {
                             if let Ok(n) = val.parse::<u8>() {
@@ -261,6 +353,8 @@ impl UiSettings {
         let body = format!(
             "language = \"{}\"\n\
              backdrop_style = \"{}\"\n\
+             cassette_finish = \"{}\"\n\
+             disc_style = \"{}\"\n\
              theme_slug = \"{}\"\n\
              blur_intensity = {}\n\
              backdrop_dimming = {}\n\
@@ -279,6 +373,8 @@ impl UiSettings {
              auto_screen_off_secs = {}\n",
             self.language.code(),
             self.backdrop_style.code(),
+            self.cassette_finish.code(),
+            self.disc_style.code(),
             self.theme_slug,
             self.blur_intensity,
             self.backdrop_dimming,
@@ -334,6 +430,21 @@ pub struct Strings {
     pub hint_modal: &'static str,
     pub about_title: &'static str,
     pub about_license: &'static str,
+    pub exit_modal_title: &'static str,
+    pub exit_keep_bg_title: &'static str,
+    pub exit_keep_bg_desc: &'static str,
+    pub exit_stop_all_title: &'static str,
+    pub exit_stop_all_desc: &'static str,
+    pub exit_cancel_title: &'static str,
+    pub exit_cancel_desc: &'static str,
+    pub scan_subtitle: &'static str,
+    pub scan_scanning: &'static str,
+    pub scan_indexing: &'static str,
+    pub scan_hide_hint: &'static str,
+    pub cassette_finish_label: &'static str,
+    pub cassette_finish_desc: &'static str,
+    pub disc_style_label: &'static str,
+    pub disc_style_desc: &'static str,
 }
 
 const EN_STRINGS: Strings = Strings {
@@ -363,11 +474,26 @@ const EN_STRINGS: Strings = Strings {
     theme_label: "Color Theme",
     blur_label: "Fullscreen Lyrics Blur",
     rescan_label: "Rescan Music Library",
-    hint_library: "[<-] Sidebar   [A/Z] Select   [L1/R1] Tab   [SELECT] Search   [F1] EQ   [START] Background",
+    hint_library: "[<-] Sidebar   [A/Z] Select   [L1/R1] Tab   [SELECT] Search   [F1] EQ   [B] Exit",
     hint_now_playing: "[A/Z] Play/Pause   [Y/V] Switch View   [L/R] Seek   [X/C] Menu   [F1] EQ   [F2] Clean DAC",
     hint_modal: "[D-Pad] Navigate/Adjust   [A/Z] Confirm   [B/X] Close",
     about_title: "Xinced v0.2 — © 2026 Lâm Hải Thắng",
     about_license: "License: PolyForm Noncommercial 1.0.0 (Personal Use Only)",
+    exit_modal_title: "Power & Exit Options",
+    exit_keep_bg_title: "Exit UI & Keep Music Playing",
+    exit_keep_bg_desc: "Close UI to free all RAM/GPU for gaming; music keeps playing in background.",
+    exit_stop_all_title: "Quit & Stop Everything",
+    exit_stop_all_desc: "Fade out, flush audio buffer, and shut down both UI and daemon.",
+    exit_cancel_title: "Cancel",
+    exit_cancel_desc: "Close this dialog and return to the player immediately.",
+    scan_subtitle: "Lossless Audio Engine",
+    scan_scanning: "Scanning library...",
+    scan_indexing: "Indexing metadata...",
+    scan_hide_hint: "[B] Hide to Background",
+    cassette_finish_label: "Cassette Shell Finish",
+    cassette_finish_desc: "Smoked Translucent or Brushed Silver Label",
+    disc_style_label: "Disc Style",
+    disc_style_desc: "Full-Bleed Album Disc or Classic Black Vinyl",
 };
 
 const VI_STRINGS: Strings = Strings {
@@ -397,11 +523,26 @@ const VI_STRINGS: Strings = Strings {
     theme_label: "Bảng màu giao diện",
     blur_label: "Độ mờ nền Lyrics",
     rescan_label: "Quét lại thư viện nhạc",
-    hint_library: "[<-] Thanh bên   [A] Chọn   [L1/R1] Thẻ   [SELECT] Tìm   [F1] EQ   [START] Chạy nền",
+    hint_library: "[<-] Thanh bên   [A] Chọn   [L1/R1] Thẻ   [SELECT] Tìm   [F1] EQ   [B] Thoát",
     hint_now_playing: "[A] Phát/Dừng   [Y] Đổi giao diện   [L/R] Tua   [X] Menu   [F1] EQ   [F2] Clean DAC",
     hint_modal: "[D-Pad] Chọn/Chỉnh   [A] Xác nhận   [B] Đóng",
     about_title: "Xinced v0.2 — © 2026 Lâm Hải Thắng",
     about_license: "Giấy phép: PolyForm Noncommercial 1.0.0 (Chỉ dùng cá nhân)",
+    exit_modal_title: "Tùy Chọn Thoát Ứng Dụng",
+    exit_keep_bg_title: "Thoát Ra Ngoài & Giữ Nhạc Chạy Nền",
+    exit_keep_bg_desc: "Đóng giao diện để giải phóng RAM/GPU chơi game; nhạc tiếp tục phát ngầm.",
+    exit_stop_all_title: "Thoát Hẳn & Tắt Hoàn Toàn",
+    exit_stop_all_desc: "Dừng phát nhạc, xả bộ đệm âm thanh và tắt cả giao diện lẫn tiến trình nền.",
+    exit_cancel_title: "Hủy Bỏ",
+    exit_cancel_desc: "Đóng hộp thoại và quay lại ứng dụng ngay lập tức.",
+    scan_subtitle: "Trình phát âm thanh Lossless",
+    scan_scanning: "Scanning library...",
+    scan_indexing: "Indexing metadata...",
+    scan_hide_hint: "[B] Hide to Background",
+    cassette_finish_label: "Vỏ băng Cassette",
+    cassette_finish_desc: "Nhựa khói trong suốt hoặc Nhãn kim loại xước bạc",
+    disc_style_label: "Kiểu đĩa Vinyl",
+    disc_style_desc: "Đĩa bìa Album tràn viền hoặc Đĩa than đen cổ điển",
 };
 
 #[must_use]

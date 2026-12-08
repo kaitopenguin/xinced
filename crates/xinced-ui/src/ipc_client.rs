@@ -23,6 +23,10 @@ impl IpcClient {
         Self { stream: None }
     }
 
+    pub fn disconnect(&mut self) {
+        self.stream = None;
+    }
+
     pub fn restart_stale_daemon(&mut self) -> Result<(), IpcError> {
         self.stream = None;
         #[cfg(windows)]

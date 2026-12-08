@@ -581,6 +581,20 @@ pub struct DaemonState {
     pub smart_shuffle_bias: bool,
     #[serde(default)]
     pub peak_output_dbfs: f32,
+    #[serde(default)]
+    pub active_bitrate_kbps: u32,
+    #[serde(default)]
+    pub waveform_64: Vec<i8>,
+    #[serde(default)]
+    pub scan_active: bool,
+    #[serde(default)]
+    pub scan_phase: u8,
+    #[serde(default)]
+    pub scan_done: u32,
+    #[serde(default)]
+    pub scan_total: u32,
+    #[serde(default)]
+    pub scan_current_file: String,
     pub last_error: Option<String>,
 }
 
@@ -631,6 +645,7 @@ pub enum ClientRequest {
     VerifyTrackIntegrity(u32),
     RefreshDac,
     Shutdown,
+    ShutdownDaemon,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

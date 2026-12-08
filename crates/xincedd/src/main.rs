@@ -5,15 +5,15 @@ mod ipc;
 mod library;
 
 use audio::device_manager;
-use audio::engine::{load_resume, AudioEngine, ResumeState};
+use audio::engine::{compute_track_bitrate_kbps, load_resume, AudioEngine, ResumeState};
 use ipc::{spawn_ipc_server, IpcCommand};
 use library::{
     cache_file_path, discover_music_dirs, load_cached_library, save_cached_library,
-    scan_all_music_dirs,
+    scan_all_music_dirs_with_progress, ScanProgress,
 };
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xinced_proto::{ClientRequest, DaemonResponse, RepeatMode, TrackMeta};
@@ -75,7 +75,22 @@ fn restore_queue_from_resume(engine: &mut AudioEngine, tracks: &[TrackMeta], res
             engine.state.sample_rate = tr.sample_rate;
             engine.state.bit_depth = tr.bit_depth;
             engine.state.codec_name.clone_from(&tr.codec);
+            engine.state.active_bitrate_kbps = compute_track_bitrate_kbps(tr);
         }
+    }
+}
+
+fn sync_scan_progress(engine: &mut AudioEngine, progress: &ScanProgress) {
+    engine.state.scan_active = progress.active.load(Ordering::Acquire);
+    engine.state.scan_phase = progress.phase.load(Ordering::Acquire);
+    engine.state.scan_done = progress.done.load(Ordering::Acquire);
+    engine.state.scan_total = progress.total.load(Ordering::Acquire);
+    if engine.state.scan_active {
+        if let Ok(guard) = progress.current_file.try_lock() {
+            engine.state.scan_current_file.clone_from(&guard);
+        }
+    } else {
+        engine.state.scan_current_file.clear();
     }
 }
 
@@ -178,16 +193,25 @@ fn main() {
     // Only auto-scan on startup when cache is empty (first boot); otherwise load from library.bin in <30ms
     // and rescan only when the user triggers RescanLibrary.
     let (scan_tx, scan_rx) = mpsc::channel::<Vec<TrackMeta>>();
+    let scan_progress = Arc::new(ScanProgress::new());
     let mut rescan_in_flight = false;
     if tracks.is_empty() {
         rescan_in_flight = true;
+        scan_progress.active.store(true, Ordering::Release);
+        scan_progress.phase.store(1, Ordering::Release);
         let snapshot = tracks.clone();
         let tx_clone = scan_tx.clone();
+        let prog_clone = Arc::clone(&scan_progress);
         thread::Builder::new()
             .name("xincedd-scan".to_string())
             .spawn(move || {
-                if let Ok(scanned) = scan_all_music_dirs(&snapshot) {
-                    let _ = tx_clone.send(scanned);
+                match scan_all_music_dirs_with_progress(&snapshot, &prog_clone) {
+                    Ok(scanned) => {
+                        let _ = tx_clone.send(scanned);
+                    }
+                    Err(_) => {
+                        prog_clone.active.store(false, Ordering::Release);
+                    }
                 }
             })
             .ok();
@@ -200,6 +224,8 @@ fn main() {
     loop {
         while let Ok(scanned) = scan_rx.try_recv() {
             rescan_in_flight = false;
+            scan_progress.active.store(false, Ordering::Release);
+            scan_progress.phase.store(0, Ordering::Release);
             let changed = scanned.len() != tracks.len()
                 || scanned
                     .iter()
@@ -208,6 +234,7 @@ fn main() {
             if changed || tracks.is_empty() {
                 apply_scanned_library(&mut engine, &mut tracks, scanned, &cache_path, &resume);
             }
+            sync_scan_progress(&mut engine, &scan_progress);
         }
 
         // Handle IPC commands
@@ -216,23 +243,35 @@ fn main() {
                 ClientRequest::Ping => DaemonResponse::Pong,
                 ClientRequest::GetState => {
                     engine.sync_from_atomics();
+                    sync_scan_progress(&mut engine, &scan_progress);
                     DaemonResponse::State(engine.state.clone())
                 }
                 ClientRequest::GetLibrary => DaemonResponse::Library(tracks.clone()),
                 ClientRequest::RescanLibrary => {
                     if !rescan_in_flight {
                         rescan_in_flight = true;
+                        scan_progress.active.store(true, Ordering::Release);
+                        scan_progress.phase.store(1, Ordering::Release);
+                        scan_progress.done.store(0, Ordering::Release);
+                        scan_progress.total.store(0, Ordering::Release);
                         let snapshot = tracks.clone();
                         let tx_clone = scan_tx.clone();
+                        let prog_clone = Arc::clone(&scan_progress);
                         thread::Builder::new()
                             .name("xincedd-rescan".to_string())
                             .spawn(move || {
-                                if let Ok(scanned) = scan_all_music_dirs(&snapshot) {
-                                    let _ = tx_clone.send(scanned);
+                                match scan_all_music_dirs_with_progress(&snapshot, &prog_clone) {
+                                    Ok(scanned) => {
+                                        let _ = tx_clone.send(scanned);
+                                    }
+                                    Err(_) => {
+                                        prog_clone.active.store(false, Ordering::Release);
+                                    }
                                 }
                             })
                             .ok();
                     }
+                    sync_scan_progress(&mut engine, &scan_progress);
                     DaemonResponse::Library(tracks.clone())
                 }
                 ClientRequest::PlayQueue {
@@ -477,11 +516,17 @@ fn main() {
                     engine.verify_track_integrity(tr.as_ref());
                     DaemonResponse::State(engine.state.clone())
                 }
-                ClientRequest::Shutdown => {
+                ClientRequest::Shutdown | ClientRequest::ShutdownDaemon => {
+                    engine.sync_from_atomics();
                     engine.save_resume(&tracks);
                     let _ = save_cached_library(&cache_path, &tracks);
-                    engine.shutdown();
+                    engine.fade_out_and_shutdown();
+                    #[cfg(unix)]
+                    {
+                        let _ = std::fs::remove_file(xinced_proto::UNIX_IPC_PATH);
+                    }
                     let _ = cmd.reply.send(DaemonResponse::Ack);
+                    thread::sleep(Duration::from_millis(20));
                     return;
                 }
             };
@@ -498,6 +543,7 @@ fn main() {
                         engine.state.duration_ms = tr.duration_ms;
                         engine.state.sample_rate = tr.sample_rate;
                         engine.state.bit_depth = tr.bit_depth;
+                        engine.state.active_bitrate_kbps = compute_track_bitrate_kbps(&tr);
                         engine.state.codec_name = tr.codec;
                         let nxt = compute_next_track(&engine, &tracks);
                         engine.set_next_track(nxt);

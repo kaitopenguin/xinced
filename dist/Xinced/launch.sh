@@ -43,19 +43,30 @@ fi
 # Ensure executables have +x permission on SD card
 chmod +x "$APP_DIR/xincedd" "$APP_DIR/xinced-ui" 2>/dev/null || true
 
-# Restart xincedd if an older background daemon is running from before an SD card update
-XINCED_VER="0.1"
+# Reconnect cleanly if xincedd is already running in background (only restart if binary was updated)
+XINCED_VER="0.2"
 if pgrep -x "xincedd" > /dev/null 2>&1; then
     CUR_VER="$(cat /tmp/xincedd.ver 2>/dev/null || true)"
-    if [ "$CUR_VER" != "$XINCED_VER" ] || [ ! -f /tmp/xincedd.stamp ] || [ "$APP_DIR/xincedd" -nt /tmp/xincedd.stamp ]; then
+    if [ -n "$CUR_VER" ] && [ "$CUR_VER" != "$XINCED_VER" ]; then
         killall -9 xincedd 2>/dev/null || true
         rm -f /tmp/xinced.sock
         sleep 0.25
+    elif [ -f /tmp/xincedd.stamp ] && [ "$APP_DIR/xincedd" -nt /tmp/xincedd.stamp ]; then
+        killall -9 xincedd 2>/dev/null || true
+        rm -f /tmp/xinced.sock
+        sleep 0.25
+    elif [ ! -S /tmp/xinced.sock ]; then
+        killall -9 xincedd 2>/dev/null || true
+        sleep 0.25
+    else
+        [ -f /tmp/xincedd.ver ] || echo "$XINCED_VER" > /tmp/xincedd.ver 2>/dev/null || true
+        [ -f /tmp/xincedd.stamp ] || touch /tmp/xincedd.stamp 2>/dev/null || true
     fi
 fi
 
 # Start background audio daemon if not already running
 if ! pgrep -x "xincedd" > /dev/null 2>&1; then
+    rm -f /tmp/xinced.sock 2>/dev/null || true
     "$APP_DIR/xincedd" > "$APP_DIR/xincedd.log" 2>&1 &
     echo "$XINCED_VER" > /tmp/xincedd.ver 2>/dev/null || true
     touch /tmp/xincedd.stamp 2>/dev/null || true

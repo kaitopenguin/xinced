@@ -24,8 +24,8 @@ WHITE = (255, 255, 255, 255)
 SCALE = 4  # 4x supersampling
 
 
-def make_canvas(size: int) -> tuple[Image.Image, ImageDraw.ImageDraw, int]:
-    s = size * SCALE
+def make_canvas(size: int, scale: int = SCALE) -> tuple[Image.Image, ImageDraw.ImageDraw, int]:
+    s = size * scale
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     return img, draw, s
@@ -37,9 +37,9 @@ def finish_icon(img: Image.Image, size: int, out_path: Path) -> None:
     resized.save(out_path, "PNG")
 
 
-def stroke_width(size: int) -> int:
-    # 1.75px at 24px base -> scaled by 4x supersampling
-    return max(2, round(1.75 * (size / 24.0) * SCALE))
+def stroke_width(size: int, scale: int = SCALE) -> int:
+    # 1.75px at 24px base -> scaled by SSAA factor
+    return max(2, round(1.75 * (size / 24.0) * scale))
 
 
 def draw_rounded_line(
@@ -231,6 +231,20 @@ def draw_hires_badge(draw: ImageDraw.ImageDraw, s: int, sw: int) -> None:
         draw_rounded_line(draw, (u(x, s), u(y1, s)), (u(x, s), u(y2, s)), sw)
 
 
+def draw_power(draw: ImageDraw.ImageDraw, s: int, sw: int) -> None:
+    # IEC 60417-5009 Power symbol: open ring with top gap + vertical center stem, rounded caps
+    cx, cy, r = 12.0, 12.5, 7.2
+    arc_pts = []
+    steps = 72
+    start_deg = -48.0
+    end_deg = 228.0
+    for i in range(steps + 1):
+        ang = math.radians(start_deg + (end_deg - start_deg) * (i / steps))
+        arc_pts.append((u(cx + r * math.cos(ang), s), u(cy + r * math.sin(ang), s)))
+    draw_polyline_rounded(draw, arc_pts, sw)
+    draw_rounded_line(draw, (u(12.0, s), u(3.5, s)), (u(12.0, s), u(11.5, s)), sw)
+
+
 ICONS = {
     "play": draw_play,
     "pause": draw_pause,
@@ -254,6 +268,7 @@ ICONS = {
     "settings": draw_settings,
     "lock_hold": draw_lock_hold,
     "hires_badge": draw_hires_badge,
+    "power": draw_power,
 }
 
 
@@ -416,11 +431,20 @@ def download_fonts() -> None:
 
 
 def main() -> None:
+    import shutil
+
+    win_icons_dir = ROOT / "Xinced_Windows_Test" / "assets" / "icons"
     for size, out_dir in ((24, ICONS_24_DIR), (32, ICONS_32_DIR)):
         for name, fn in ICONS.items():
-            img, draw, s = make_canvas(size)
-            fn(draw, s, stroke_width(size))
-            finish_icon(img, size, out_dir / f"{name}.png")
+            ssaa = 8 if name == "power" else SCALE
+            img, draw, s = make_canvas(size, ssaa)
+            fn(draw, s, stroke_width(size, ssaa))
+            dest = out_dir / f"{name}.png"
+            finish_icon(img, size, dest)
+            if win_icons_dir.exists():
+                win_sub = win_icons_dir / str(size)
+                win_sub.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, win_sub / f"{name}.png")
     print(f"[icons] generated {len(ICONS)} icons at 24x24 and 32x32")
     generate_app_icon()
     print("[icons] generated 128x128 icon.png")

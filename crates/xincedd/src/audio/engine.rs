@@ -459,6 +459,7 @@ impl AudioEngine {
         self.state.sample_rate = track.sample_rate;
         self.state.bit_depth = track.bit_depth;
         self.state.codec_name.clone_from(&track.codec);
+        self.state.active_bitrate_kbps = compute_track_bitrate_kbps(track);
         self.state.is_playing = true;
         self.state.is_paused = false;
         self.state.position_ms = seek_ms;
@@ -1068,6 +1069,20 @@ impl AudioEngine {
             for (dst, &val) in self.state.spectrum_64.iter_mut().zip(bins.iter()) {
                 *dst = val;
             }
+            if self.state.waveform_64.len() != 64 {
+                self.state.waveform_64.resize(64, 0);
+            }
+            for (dst, src) in self
+                .state
+                .waveform_64
+                .iter_mut()
+                .zip(self.atomics.spectrum_bands.iter())
+            {
+                let s = f32::from_bits(src.load(Ordering::Relaxed));
+                *dst = (s.clamp(-1.0, 1.0) * 127.0).round() as i8;
+            }
+        } else {
+            self.state.waveform_64.fill(0);
         }
         if self.last_proc_read.elapsed() >= Duration::from_secs(1) {
             self.last_proc_read = Instant::now();
@@ -1127,10 +1142,30 @@ impl AudioEngine {
         }
     }
 
-    pub fn shutdown(&self) {
+    pub fn fade_out_and_shutdown(&mut self) {
+        if self.atomics.is_playing.swap(false, Ordering::AcqRel) {
+            // Allow 30ms audio callback fade-out to complete before dropping stream
+            thread::sleep(Duration::from_millis(40));
+        }
+        self.state.is_playing = false;
         let _ = self.cmd_tx.send(DecoderCmd::Shutdown);
+        self._stream = None;
         device_manager::set_usb_host_mode(false);
     }
+}
+
+#[must_use]
+pub fn compute_track_bitrate_kbps(track: &TrackMeta) -> u32 {
+    if track.duration_ms > 0 {
+        if let Ok(meta) = fs::metadata(&track.path) {
+            let bits = meta.len().saturating_mul(8);
+            let kbps = (bits / track.duration_ms) as u32;
+            if kbps > 0 {
+                return kbps;
+            }
+        }
+    }
+    (u64::from(track.sample_rate) * u64::from(track.bit_depth.max(16)) * 2 / 1000) as u32
 }
 
 #[must_use]
@@ -1549,7 +1584,7 @@ impl AudioRenderCore {
         pkt_rx: Receiver<AudioPacket>,
     ) -> Self {
         let safe_ramp_step = 1.0 / (f64::from(sample_rate.max(8000)) * 0.250).max(1.0);
-        let fade_out_step = 1.0 / (f64::from(sample_rate.max(8000)) * 0.015).max(1.0);
+        let fade_out_step = 1.0 / (f64::from(sample_rate.max(8000)) * 0.030).max(1.0);
         let local_seek_gen = atomics.seek_generation.load(Ordering::Acquire);
         Self {
             eq: ParametricEq10::new(),
@@ -1758,10 +1793,10 @@ impl AudioRenderCore {
             sum_sq_r += out_r * out_r;
             peak_l = peak_l.max(out_l.abs());
             peak_r = peak_r.max(out_r.abs());
-            if let Some(slot) = self.fft_ring.get_mut(self.fft_pos & 63) {
+            if let Some(slot) = self.fft_ring.get_mut(self.fft_pos & 127) {
                 *slot = ((out_l + out_r) * 0.5) as f32;
             }
-            self.fft_pos = (self.fft_pos + 1) & 63;
+            self.fft_pos = (self.fft_pos + 1) & 127;
             if ch_count == 1 {
                 if let Some(cell) = data.get_mut(base) {
                     *cell = convert(f64::midpoint(out_l, out_r), &mut self.dither);
@@ -1814,7 +1849,7 @@ impl AudioRenderCore {
             for (i, dst) in self.atomics.spectrum_bands.iter().enumerate() {
                 let s = self
                     .fft_ring
-                    .get((self.fft_pos + i) & 63)
+                    .get((self.fft_pos + i * 2) & 127)
                     .copied()
                     .unwrap_or(0.0);
                 dst.store(s.to_bits(), Ordering::Relaxed);

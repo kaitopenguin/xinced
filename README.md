@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.1-blueviolet.svg" alt="Version 0.1" />
+  <img src="https://img.shields.io/badge/version-0.2-blueviolet.svg" alt="Version 0.2" />
   <img src="https://img.shields.io/badge/rust-2021-orange.svg" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/target-aarch64--linux--gnu-blue.svg" alt="ARM64 Linux" />
   <img src="https://img.shields.io/badge/device-TrimUI%20Brick%20Pro-blueviolet.svg" alt="TrimUI Brick Pro" />
@@ -24,22 +24,37 @@
 | :---: | :---: |
 | ![Split View](docs/screenshots/split_view_liner.png) | ![Fullscreen Lyrics](docs/screenshots/fullscreen_spicy_lyrics.png) |
 
-| Walkman Cassette Mode | Audiophile Audio &amp; DAC Settings |
+| Walkman Cassette (Melody Waveform) | Vinyl Turntable (33.3 RPM) |
 | :---: | :---: |
-| ![Walkman Cassette](docs/screenshots/walkman_cassette.png) | ![Audio & DAC Settings](docs/screenshots/audiophile_dsp_settings.png) |
+| ![Walkman Cassette](docs/screenshots/walkman_cassette.png) | ![Vinyl Turntable](docs/screenshots/vinyl_classic_black.png) |
+
+| Theatre View (Blurred Orbital Backdrop) | Audiophile Audio &amp; DAC Settings |
+| :---: | :---: |
+| ![Theatre Mode](docs/screenshots/theatre_view.png) | ![Audio & DAC Settings](docs/screenshots/audiophile_dsp_settings.png) |
+
+| Minimalist Startup Library Scan | Background Daemon Power &amp; Exit Options |
+| :---: | :---: |
+| ![Startup Scan](docs/screenshots/startup_scan.png) | ![Power & Exit Modal](docs/screenshots/exit_confirm.png) |
 
 ---
 
 ## Key Features
 
-- **Zero-Stutter Async Asset &amp; Lyrics Pipeline:** Cover art extraction (`340×340` SDF corners + `64×64` orbital blur) and `.ttml`/`.elrc`/`.lrc` parsing run on a dedicated background worker thread with `< 5s` look-ahead pre-warming and progressive per-frame glyph caching — keeping the UI rock-solid at 30/60fps without blocking track transitions.
+- **Zero-Stutter Async Asset &amp; Lyrics Pipeline:** Cover art extraction (`340×340` / `360×360` SDF rounded art + `64×64` orbital blur) and `.ttml`/`.elrc`/`.lrc` parsing run on a dedicated background worker thread with `< 5s` look-ahead pre-warming, strict word-wrapping, and optical ink-box glyph centering (`CachedText`) + crisp pixel rendering (`SDL_RENDER_SCALE_QUALITY="0"` for `< 24px` UI text).
+- **What's New in v0.2:**
+  - **Minimalist Startup Scan Splash (`StartupScanView`):** Instant dark boot splash with tracked `xinced` logotype, live folder/file scan counter (`ScanProgressUpdate`), and `380×3px` progress indicator.
+  - **Power &amp; Background Playback Control (`ExitConfirmModal`):** Compact rail-aligned Power button on Library screen with choices to **Exit UI &amp; Keep Music Playing** (freeing GPU/RAM for gaming), **Quit &amp; Stop Everything** (30ms smooth audio fade-out + `ShutdownDaemon`), and automatic IPC daemon reconnect in `launch.sh`.
+  - **Cassette Tape Melody Oscilloscope &amp; Dual Shells:** Smoked translucent &amp; brushed silver cassette views whose center tape-window waveform reacts dynamically to `spectrum_64` real-time audio harmonics.
+  - **Audiophile Vinyl Turntable &amp; Theatre View:** 380px SDF rotating vinyl/full-bleed album disc with specular sheen &amp; tonearm, plus minimalist Theatre Mode with blurred orbital backdrop and auto-hiding transport pill.
+  - **Windows Hardware Emulator Panel:** Interactive side control deck (`emulator_panel.rs`) + `--screenshot-demo` headless showcase generator for local Windows previewing.
 - **TrimUI Brick Pro &amp; USB-C DAC Audio Engine (`xincedd`):**
   - Routes internal Speaker &amp; 3.5mm jack cleanly through ALSA `default` / `plug:dmix` (`48 kHz`), leaving TrimUI firmware headphone switching untouched so nothing is accidentally muted.
   - Exclusive direct `hw:X,0` ALSA path + automatic USB-C host mode switching for external USB DACs (including **Conexant CX31993**), restoring charging mode cleanly on exit.
   - Unity-gain single-stage linear volume (`100% = 1.0`, `0.0 dB`), zero-dB ReplayGain default, **Output Preamp / Master Gain (`0 dB` to `+12 dB`)**, and live **Peak Output Level (`dBFS`)** telemetry right next to the volume bar.
-- **8 Now Playing Viewing Modes (`Y`):** `Split View`, `Only Lyrics` (Fullscreen `1024×768` word-sweep pop), `Theatre View`, `Visualizer Studio` (64-band FFT Spectrum / Oscilloscope / Radial Halo), `Dual Analog VU Meter`, `Walkman Cassette`, `Vinyl Turntable` (33⅓ RPM), and `Audiophile Telemetry`.
+- **8 Now Playing Viewing Modes (`Y`):** `Split View`, `Only Lyrics` (Fullscreen `1024×768` word-sweep pop), `Theatre View` (360×360 SDF art &amp; word-wrapped lyrics spotlight), `Visualizer Studio` (64-band FFT Spectrum / Oscilloscope / Radial Halo), `Dual Analog VU Meter`, `Walkman Cassette` (Smoked Translucent / Brushed Silver with melody-driven waveform), `Vinyl Turntable` (33.3 RPM Classic Black / Full-Bleed Album Disc), and `Audiophile Telemetry`.
+- **Background Daemon Power &amp; Live Startup Scan:** Minimalist `StartupScanView` progress splash on cold boot, compact Library rail Power menu (`ExitConfirmModal` with background keep-alive or 30ms fade-out `ShutdownDaemon`), and automatic IPC reconnect in `launch.sh`.
 - **64-bit DSP &amp; Equalizer:** 10-band Parametric EQ (`20 Hz–20 kHz`, `-12..+12 dB`, `Q`), AutoEQ `.txt` loader (`eq_profiles/`), Bauer binaural crossfeed, `TPDF` / Noise-Shaping dither, 4-point Cubic Hermite resampler, and Clean DAC / Bit-Perfect bypass with zero-fill buffer &amp; Biquad state flush.
-- **51 Curated Themes &amp; Bilingual UI:** Instant **English / Tiếng Việt** toggle in *Appearance* and *Controls* (persisted to `settings.toml`), plus 51 themes across 6 categories with color swatch cards and live preview.
+- **51 Curated Themes &amp; Bilingual UI:** Instant **English / Tiếng Việt** toggle in *Appearance* and *Controls* (persisted to `settings.toml`), plus 51 themes across 6 categories with optical ink-box glyph centering and crisp small-UI font rendering.
 
 ---
 
@@ -77,7 +92,7 @@ crates/
 
 ## Installation (TrimUI Brick Pro)
 
-1. Download `Xinced-v0.1-TrimUI-Brick-Pro.zip` from [Releases](../../releases).
+1. Download `Xinced-v0.2-TrimUI-Brick-Pro.zip` from [Releases](../../releases).
 2. Extract the `Xinced` folder to `/mnt/SDCARD/Apps/Xinced/`.
 3. Place your music library (`.flac`, `.wav`, `.alrc`/`.m4a`, `.mp3`, `.ogg`, `.opus` + `.ttml`/`.elrc`/`.lrc`) in `/mnt/SDCARD/Music/`.
 4. Launch **Xinced** from the Apps menu.

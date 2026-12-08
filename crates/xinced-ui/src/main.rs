@@ -206,8 +206,13 @@ fn main() {
         let palette = theme::Palette3::from_rgba(&img_rgba);
         let mut art340_buf = img_rgba.as_raw().clone();
         theme::apply_sdf_rounded_corners(&mut art340_buf, 340, 340, 14.0);
+        let mut art360_buf = image::imageops::resize(&img_rgba, 360, 360, image::imageops::FilterType::CatmullRom).into_raw();
+        theme::apply_sdf_rounded_corners(&mut art360_buf, 360, 360, 16.0);
         let mut art36_raw = image::imageops::resize(&img_rgba, 36, 36, image::imageops::FilterType::Triangle).into_raw();
         theme::apply_sdf_rounded_corners(&mut art36_raw, 36, 36, 6.0);
+        let disc_full_buf = assets::build_full_bleed_vinyl_disc_380_rgba(&img_rgba);
+        let disc_classic_buf = assets::build_classic_vinyl_disc_380_rgba(&img_rgba);
+        let disc_sheen_buf = assets::build_disc_sheen_380_rgba();
         let bd_rgba = theme::build_cover_blur_rgba(&img_rgba, palette, demo_app.theme, 256, 192, 20.0, 0.42);
         let bd_full_rgba = theme::build_cover_blur_rgba(
             &img_rgba,
@@ -221,9 +226,24 @@ fn main() {
         let (orb_rgba, avg_lum) = theme::build_orbital_blur_64_rgba(&img_rgba, palette);
         let gl_rgba = theme::build_ambient_glow_rgba(palette, 256);
 
-        if let (Ok(t340), Ok(t36), Ok(bd), Ok(bd_full), Ok(orb), Ok(gl)) = (
+        if let (
+            Ok(t340),
+            Ok(t360),
+            Ok(t36),
+            Ok(d_full),
+            Ok(d_classic),
+            Ok(d_sheen),
+            Ok(bd),
+            Ok(bd_full),
+            Ok(orb),
+            Ok(gl),
+        ) = (
             assets::rgba_to_texture(&art340_buf, 340, 340, true, &creator),
+            assets::rgba_to_texture(&art360_buf, 360, 360, true, &creator),
             assets::rgba_to_texture(&art36_raw, 36, 36, true, &creator),
+            assets::rgba_to_texture(&disc_full_buf, 380, 380, true, &creator),
+            assets::rgba_to_texture(&disc_classic_buf, 380, 380, true, &creator),
+            assets::rgba_to_texture(&disc_sheen_buf, 380, 380, true, &creator),
             assets::rgba_to_texture(&bd_rgba, 256, 192, true, &creator),
             assets::rgba_to_texture(&bd_full_rgba, 256, 192, true, &creator),
             assets::rgba_to_texture(&orb_rgba, 64, 64, true, &creator),
@@ -232,7 +252,11 @@ fn main() {
             demo_app.cover = CoverArtBundle {
                 track_id: 1,
                 art_340: Some(t340),
+                art_360: Some(t360),
                 art_36: Some(t36),
+                disc_full_380: d_full,
+                disc_classic_380: d_classic,
+                disc_sheen_380: d_sheen,
                 glow: gl,
                 backdrop: bd,
                 backdrop_full: bd_full,
@@ -326,9 +350,13 @@ fn main() {
             codec_name: "FLAC".to_string(),
             active_dac_name: "CX31993 USB-C DAC".to_string(),
             cx31993_detected: true,
-            volume: 0.85,
+            volume: 0.56,
             preamp_db: 3.0,
             peak_output_dbfs: -2.4,
+            active_bitrate_kbps: 4940,
+            waveform_64: (0..64)
+                .map(|i| (((i as f32 * 0.42).sin() * 0.65 + (i as f32 * 0.91).cos() * 0.35) * 110.0) as i8)
+                .collect(),
             bit_perfect: true,
             signal_path: xinced_proto::SignalPathInfo {
                 source_desc: "24-bit / 96.0 kHz FLAC".to_string(),
@@ -366,13 +394,57 @@ fn main() {
         demo_app.render(&mut canvas, &mut fonts, &mut icons);
         save_demo("fullscreen_spicy_lyrics.png", &mut canvas);
 
-        // 3. Walkman Cassette Mode
+        // 3. Theatre View (Word-Wrapped 3-line Lyrics + Blurred Backdrop + 360x360 Cover)
+        demo_app.np_mode = ui::NowPlayingMode::TheatreView;
+        demo_app.orbital_time = 2.4;
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("theatre_view.png", &mut canvas);
+
+        // 4. Vinyl Turntable (Full-Bleed & Classic Black Vinyl)
+        demo_app.np_mode = ui::NowPlayingMode::VinylTurntable;
+        demo_app.daemon.is_playing = true;
+        demo_app.vinyl_angle = 0.55;
+        demo_app.tonearm_angle = 1.92;
+        demo_app.disc_style = i18n::DiscStyle::FullBleedAlbum;
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("vinyl_full_bleed.png", &mut canvas);
+
+        demo_app.disc_style = i18n::DiscStyle::ClassicBlackVinyl;
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("vinyl_classic_black.png", &mut canvas);
+        demo_app.daemon.is_playing = false;
+
+        // 5. Walkman Cassette Mode (Smoked Translucent & Brushed Silver)
         demo_app.np_mode = ui::NowPlayingMode::Cassette;
+        demo_app.daemon.is_playing = true;
         demo_app.cassette_angle = 0.65;
+        demo_app.cassette_finish = i18n::CassetteFinish::SmokedTranslucent;
         demo_app.render(&mut canvas, &mut fonts, &mut icons);
         save_demo("walkman_cassette.png", &mut canvas);
 
-        // 4. Audiophile Audio & DAC Settings (Output Preamp + Live Peak dBFS)
+        demo_app.cassette_finish = i18n::CassetteFinish::BrushedSilverLabel;
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("walkman_cassette_silver.png", &mut canvas);
+        demo_app.daemon.is_playing = false;
+
+        // 4. Exit Confirm Modal
+        demo_app.overlay = ui::OverlayModal::ExitConfirm { row: 0 };
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("exit_confirm.png", &mut canvas);
+        demo_app.overlay = ui::OverlayModal::None;
+
+        // 5. Startup Scan View
+        demo_app.startup_scan_visible = true;
+        demo_app.daemon.scan_active = true;
+        demo_app.daemon.scan_phase = 2;
+        demo_app.daemon.scan_done = 420;
+        demo_app.daemon.scan_total = 4853;
+        demo_app.daemon.scan_current_file = "Utada Hikaru / First Love (24bit-96kHz)/01 - Automatic.flac".to_string();
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("startup_scan.png", &mut canvas);
+        demo_app.startup_scan_visible = false;
+
+        // 6. Audiophile Audio & DAC Settings (Output Preamp + Live Peak dBFS)
         demo_app.np_mode = ui::NowPlayingMode::SplitView;
         demo_app.overlay = ui::OverlayModal::Settings { tab: 0, row: 7 };
         demo_app.render(&mut canvas, &mut fonts, &mut icons);
@@ -397,7 +469,16 @@ fn main() {
     }
     if let Ok(st) = ipc.get_state() {
         last_library_rev = st.library_rev;
+        let is_active_playing = st.is_playing && st.current_track_id.is_some();
+        let scan_now = st.scan_active;
         app.sync_daemon_state(st);
+        if is_active_playing {
+            app.screen = ui::Screen::NowPlaying;
+        }
+        if scan_now {
+            app.startup_scan_visible = true;
+            app.scan_started_at = Instant::now();
+        }
     }
 
     if let Some(shot_dir) = std::env::args()
@@ -555,6 +636,9 @@ fn main() {
             if app.handle_action(act, &mut ipc) {
                 break 'running;
             }
+        }
+        if app.pending_exit {
+            break 'running;
         }
         input.layout_mode = app.input_layout;
 

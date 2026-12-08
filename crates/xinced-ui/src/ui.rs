@@ -1,6 +1,6 @@
 use crate::asset_worker::{AssetRequest, AssetWorker};
 use crate::assets::{CoverArtBundle, IconSet};
-use crate::i18n::{self, BackdropStyle, Language, UiSettings};
+use crate::i18n::{self, BackdropStyle, CassetteFinish, DiscStyle, Language, UiSettings};
 use crate::input::{ActionEvent, InputLayoutMode};
 use crate::ipc_client::IpcClient;
 use crate::lyrics::{LyricLine, LyricWord, ParsedLyrics};
@@ -11,8 +11,9 @@ use crate::theme::{
 };
 use crate::themes_registry::{ThemeCategory, THEMES};
 use crate::views::{
-    render_audiophile_telemetry, render_dual_vu_meter, render_theatre_view,
-    render_vinyl_turntable, render_visualizer_studio, VisualizerStyle, VuBallistics,
+    render_audiophile_telemetry, render_cassette_view, render_dual_vu_meter,
+    render_startup_scan_view, render_theatre_view, render_vinyl_turntable,
+    render_visualizer_studio, VisualizerStyle, VuBallistics,
 };
 use sdl2::pixels::Color;
 use sdl2::rect::Rect;
@@ -218,7 +219,7 @@ impl SettingsTab {
         match self {
             Self::AudioDac => 8,
             Self::AudioLab => 7,
-            Self::Appearance => 8,
+            Self::Appearance => 10,
             Self::Lyrics => 7,
             Self::PowerCool => 7,
             Self::Controls => 7,
@@ -233,6 +234,7 @@ pub enum OverlayModal {
     Theme { row: usize },
     Settings { tab: usize, row: usize },
     ContextMenu { row: usize },
+    ExitConfirm { row: usize },
     SortSearch {
         mode_search: bool,
         kbd_row: usize,
@@ -297,9 +299,13 @@ pub struct AppState<'a> {
     pub ui_cfg: UiSettings,
     pub language: Language,
     pub backdrop_style: BackdropStyle,
+    pub cassette_finish: CassetteFinish,
+    pub disc_style: DiscStyle,
     pub orbital_time: f32,
     pub vu_ballistics: VuBallistics,
     pub vinyl_angle: f64,
+    pub vinyl_rpm_factor: f64,
+    pub tonearm_angle: f64,
     pub theatre_wake_at: Instant,
     pub peq_selected_band: usize,
     active_lyric_line_id: Option<usize>,
@@ -313,6 +319,15 @@ pub struct AppState<'a> {
     hud_blur_rect: Rect,
     hud_theme_rect: Rect,
     pub cassette_angle: f64,
+    pub cassette_heart_rect: Rect,
+    pub top_power_focused: bool,
+    pub startup_scan_visible: bool,
+    pub scan_hidden_to_bg: bool,
+    pub scan_sweep_phase: f32,
+    pub scan_started_at: Instant,
+    pub pending_exit: bool,
+    pub battery_bars: u8,
+    pub last_batt_check: Instant,
     pub status_toast: Option<(String, Instant)>,
 }
 
@@ -364,9 +379,13 @@ impl<'a> AppState<'a> {
             theme: ThemeId::from_slug(&ui_cfg.theme_slug),
             language: ui_cfg.language,
             backdrop_style: ui_cfg.backdrop_style,
+            cassette_finish: ui_cfg.cassette_finish,
+            disc_style: ui_cfg.disc_style,
             orbital_time: 0.0,
             vu_ballistics: VuBallistics::default(),
             vinyl_angle: 0.0,
+            vinyl_rpm_factor: 0.0,
+            tonearm_angle: 1.48,
             theatre_wake_at: now,
             peq_selected_band: 0,
             ui_cfg,
@@ -381,6 +400,15 @@ impl<'a> AppState<'a> {
             hud_blur_rect: Rect::new(WIN_W - 506, 15, 118, 26),
             hud_theme_rect: Rect::new(WIN_W - 380, 15, 170, 26),
             cassette_angle: 0.0,
+            cassette_heart_rect: Rect::new(0, 0, 0, 0),
+            top_power_focused: false,
+            startup_scan_visible: false,
+            scan_hidden_to_bg: false,
+            scan_sweep_phase: 0.0,
+            scan_started_at: now,
+            pending_exit: false,
+            battery_bars: read_system_battery_bars(),
+            last_batt_check: now,
             status_toast: None,
         }
     }
@@ -392,6 +420,8 @@ impl<'a> AppState<'a> {
     fn save_ui_settings(&mut self) {
         self.ui_cfg.language = self.language;
         self.ui_cfg.backdrop_style = self.backdrop_style;
+        self.ui_cfg.cassette_finish = self.cassette_finish;
+        self.ui_cfg.disc_style = self.disc_style;
         self.ui_cfg.theme_slug = self.theme.slug().to_string();
         self.ui_cfg.auto_screen_off_secs = self.auto_screen_off_secs;
         self.ui_cfg.save();
@@ -429,6 +459,17 @@ impl<'a> AppState<'a> {
     }
 
     pub fn sync_daemon_state(&mut self, mut st: DaemonState) {
+        if st.scan_active {
+            if !self.scan_hidden_to_bg {
+                self.startup_scan_visible = true;
+            }
+        } else {
+            self.scan_hidden_to_bg = false;
+            if self.startup_scan_visible && self.scan_started_at.elapsed().as_millis() > 250 {
+                self.startup_scan_visible = false;
+            }
+        }
+
         let track_changed = st.current_track_id != self.last_smooth_track_id;
         if track_changed {
             self.optimistic_position_ms = None;
@@ -651,7 +692,8 @@ impl<'a> AppState<'a> {
         self.theatre_wake_at = Instant::now();
 
         if act == ActionEvent::QuitCombo {
-            let _ = ipc.request(&ClientRequest::Shutdown);
+            self.save_ui_settings();
+            let _ = ipc.request(&ClientRequest::ShutdownDaemon);
             return true;
         }
 
@@ -673,6 +715,15 @@ impl<'a> AppState<'a> {
             self.screen_off = false;
             return false;
         }
+
+        if self.startup_scan_visible {
+            if act == ActionEvent::B {
+                self.scan_hidden_to_bg = true;
+                self.startup_scan_visible = false;
+            }
+            return false;
+        }
+
         if act == ActionEvent::F2 {
             if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::RefreshDac) {
                 let name = st.active_dac_name.clone();
@@ -686,6 +737,8 @@ impl<'a> AppState<'a> {
 
         if act == ActionEvent::Start {
             // Close UI cleanly, keep xincedd running in background!
+            self.save_ui_settings();
+            ipc.disconnect();
             return true;
         }
 
@@ -718,6 +771,9 @@ impl<'a> AppState<'a> {
                 self.handle_context_action(act, row, ipc);
                 return false;
             }
+            OverlayModal::ExitConfirm { row } => {
+                return self.handle_exit_confirm_action(act, row, ipc);
+            }
             OverlayModal::SortSearch {
                 mode_search,
                 kbd_row,
@@ -736,6 +792,10 @@ impl<'a> AppState<'a> {
                 return false;
             }
             ActionEvent::X => {
+                if self.screen == Screen::NowPlaying && self.np_mode == NowPlayingMode::Cassette {
+                    self.toggle_current_favorite(ipc);
+                    return false;
+                }
                 self.overlay = OverlayModal::ContextMenu { row: 0 };
                 return false;
             }
@@ -747,6 +807,72 @@ impl<'a> AppState<'a> {
             Screen::NowPlaying => self.handle_now_playing_action(act, ipc),
         }
         false
+    }
+
+    fn toggle_current_favorite(&mut self, ipc: &mut IpcClient) {
+        if let Some(tid) = self.daemon.current_track_id {
+            let _ = ipc.request(&ClientRequest::ToggleFavorite(tid));
+            let mut toggled_fav = None;
+            if let Some(t) = self.tracks.iter_mut().find(|t| t.id == tid) {
+                t.is_favorite = !t.is_favorite;
+                toggled_fav = Some(t.is_favorite);
+            }
+            if let Some(fav) = toggled_fav {
+                self.set_toast(if fav {
+                    "Added to Favorites"
+                } else {
+                    "Removed from Favorites"
+                });
+            }
+        }
+    }
+
+    fn confirm_exit_choice(&mut self, choice: usize, ipc: &mut IpcClient) -> bool {
+        match choice {
+            0 => {
+                self.save_ui_settings();
+                ipc.disconnect();
+                self.pending_exit = true;
+                true
+            }
+            1 => {
+                self.save_ui_settings();
+                let _ = ipc.request(&ClientRequest::ShutdownDaemon);
+                self.pending_exit = true;
+                true
+            }
+            _ => {
+                self.overlay = OverlayModal::None;
+                false
+            }
+        }
+    }
+
+    fn handle_exit_confirm_action(
+        &mut self,
+        act: ActionEvent,
+        mut row: usize,
+        ipc: &mut IpcClient,
+    ) -> bool {
+        const TOTAL: usize = 3;
+        match act {
+            ActionEvent::B => {
+                self.overlay = OverlayModal::None;
+                false
+            }
+            ActionEvent::Up => {
+                row = if row == 0 { TOTAL - 1 } else { row - 1 };
+                self.overlay = OverlayModal::ExitConfirm { row };
+                false
+            }
+            ActionEvent::Down => {
+                row = (row + 1) % TOTAL;
+                self.overlay = OverlayModal::ExitConfirm { row };
+                false
+            }
+            ActionEvent::A => self.confirm_exit_choice(row, ipc),
+            _ => false,
+        }
     }
 
     /// Direct mouse click support on the 1024x768 screen for effortless Windows testing.
@@ -761,6 +887,13 @@ impl<'a> AppState<'a> {
         }
         if self.screen_off {
             self.screen_off = false;
+            return;
+        }
+        if self.startup_scan_visible {
+            if (380..644).contains(&mx) && (454..496).contains(&my) {
+                self.scan_hidden_to_bg = true;
+                self.startup_scan_visible = false;
+            }
             return;
         }
         match self.overlay {
@@ -809,7 +942,7 @@ impl<'a> AppState<'a> {
                 return;
             }
             OverlayModal::Settings { tab, row } => {
-                let (ox, oy, ow, oh) = (132, 92, 760, 560);
+                let (ox, oy, ow, oh) = (132, 62, 760, 626);
                 if !(ox..ox + ow).contains(&mx) || !(oy..oy + oh).contains(&my) {
                     self.overlay = OverlayModal::None;
                     return;
@@ -826,8 +959,8 @@ impl<'a> AppState<'a> {
                     return;
                 }
                 // Right settings list
-                if mx >= ox + 210 && my >= oy + 148 {
-                    let clicked_row = ((my - (oy + 148)) / 56) as usize;
+                if mx >= ox + 210 && my >= oy + 132 {
+                    let clicked_row = ((my - (oy + 132)) / 47) as usize;
                     let max_rows = SettingsTab::ALL[tab.min(SettingsTab::ALL.len() - 1)].row_count();
                     if clicked_row < max_rows {
                         let dir = if mx < ox + 460 { -1_i32 } else { 1_i32 };
@@ -839,6 +972,20 @@ impl<'a> AppState<'a> {
                     }
                 } else {
                     self.overlay = OverlayModal::Settings { tab, row };
+                }
+                return;
+            }
+            OverlayModal::ExitConfirm { .. } => {
+                let (ox, oy, ow, oh) = (252, 229, 520, 310);
+                if !(ox..ox + ow).contains(&mx) || !(oy..oy + oh).contains(&my) {
+                    self.overlay = OverlayModal::None;
+                    return;
+                }
+                if my >= oy + 58 {
+                    let clicked_row = ((my - (oy + 58)) / 78) as usize;
+                    if clicked_row < 3 {
+                        self.confirm_exit_choice(clicked_row, ipc);
+                    }
                 }
                 return;
             }
@@ -866,6 +1013,13 @@ impl<'a> AppState<'a> {
             OverlayModal::None => {}
         }
 
+        // Top-left Power button click in Library rail (x=12..52, y=12..52)
+        if self.screen == Screen::Library && (12..52).contains(&mx) && (12..52).contains(&my) {
+            self.top_power_focused = false;
+            self.overlay = OverlayModal::ExitConfirm { row: 0 };
+            return;
+        }
+
         match self.screen {
             Screen::Library => {
                 // Clickable Theme pill in top-right header -> opens Theme modal
@@ -880,7 +1034,7 @@ impl<'a> AppState<'a> {
                 // Left rail tabs
                 if mx < 64 {
                     for (i, tab) in LibraryTab::ALL.iter().enumerate() {
-                        let ty = 36 + i as i32 * 56;
+                        let ty = 66 + i as i32 * 52;
                         if (ty..ty + 44).contains(&my) {
                             self.lib_tab = *tab;
                             self.sidebar_idx = i;
@@ -974,6 +1128,17 @@ impl<'a> AppState<'a> {
                         return;
                     }
                 }
+                if self.np_mode == NowPlayingMode::Cassette
+                    && (self.cassette_heart_rect.x()
+                        ..self.cassette_heart_rect.x() + self.cassette_heart_rect.width() as i32)
+                        .contains(&mx)
+                    && (self.cassette_heart_rect.y()
+                        ..self.cassette_heart_rect.y() + self.cassette_heart_rect.height() as i32)
+                        .contains(&my)
+                {
+                    self.toggle_current_favorite(ipc);
+                    return;
+                }
                 if self.np_mode == NowPlayingMode::SplitView {
                     let art_x = 40;
                     let meta_y = 456;
@@ -1027,15 +1192,44 @@ impl<'a> AppState<'a> {
     }
 
     fn handle_library_action(&mut self, act: ActionEvent, ipc: &mut IpcClient) {
+        if self.top_power_focused {
+            match act {
+                ActionEvent::A | ActionEvent::B => {
+                    self.top_power_focused = false;
+                    self.overlay = OverlayModal::ExitConfirm { row: 0 };
+                }
+                ActionEvent::Down => {
+                    self.top_power_focused = false;
+                }
+                ActionEvent::Left => {
+                    self.top_power_focused = false;
+                    self.sidebar_focused = true;
+                    self.sidebar_idx = 0;
+                }
+                ActionEvent::Right => {
+                    self.top_power_focused = false;
+                }
+                ActionEvent::Y => {
+                    if self.daemon.current_track_id.is_some() {
+                        self.top_power_focused = false;
+                        self.screen = Screen::NowPlaying;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.sidebar_focused {
             const SIDEBAR_ITEMS: usize = 9; // 0..4: LibraryTab, 5: Theme, 6: Settings, 7: EQ, 8: Search
             match act {
                 ActionEvent::Up => {
-                    self.sidebar_idx = if self.sidebar_idx == 0 {
-                        SIDEBAR_ITEMS - 1
-                    } else {
-                        self.sidebar_idx - 1
-                    };
+                    if self.sidebar_idx == 0 {
+                        self.sidebar_focused = false;
+                        self.top_power_focused = true;
+                        return;
+                    }
+                    self.sidebar_idx -= 1;
                     if let Some(&tab) = LibraryTab::ALL.get(self.sidebar_idx) {
                         self.lib_tab = tab;
                         self.group_filter = None;
@@ -1107,6 +1301,8 @@ impl<'a> AppState<'a> {
             ActionEvent::Up => {
                 if self.selected_idx > 0 {
                     self.selected_idx -= 1;
+                } else {
+                    self.top_power_focused = true;
                 }
             }
             ActionEvent::Down => {
@@ -1197,8 +1393,8 @@ impl<'a> AppState<'a> {
                     self.group_filter = None;
                     self.selected_idx = 0;
                     self.rebuild_rows();
-                } else if self.daemon.current_track_id.is_some() {
-                    self.screen = Screen::NowPlaying;
+                } else {
+                    self.overlay = OverlayModal::ExitConfirm { row: 0 };
                 }
             }
             ActionEvent::Y => {
@@ -1558,6 +1754,24 @@ impl<'a> AppState<'a> {
                 self.save_ui_settings();
                 self.set_toast(format!("Visualizer Gain: {next_s:+} dB"));
             }
+            (SettingsTab::Appearance, 8) => {
+                self.cassette_finish = self.cassette_finish.toggle();
+                self.save_ui_settings();
+                self.set_toast(format!(
+                    "{}: {}",
+                    i18n::strings(self.language).cassette_finish_label,
+                    self.cassette_finish.label(self.language)
+                ));
+            }
+            (SettingsTab::Appearance, 9) => {
+                self.disc_style = self.disc_style.toggle();
+                self.save_ui_settings();
+                self.set_toast(format!(
+                    "{}: {}",
+                    i18n::strings(self.language).disc_style_label,
+                    self.disc_style.label(self.language)
+                ));
+            }
 
             // 4. Typography & Lyrics
             (SettingsTab::Lyrics, 0) => {
@@ -1620,7 +1834,10 @@ impl<'a> AppState<'a> {
                     self.tracks = v;
                     self.loaded_lyrics_track = 0;
                     self.rebuild_rows();
-                    self.set_toast("Scanning SD card in background...");
+                    self.overlay = OverlayModal::None;
+                    self.scan_hidden_to_bg = false;
+                    self.startup_scan_visible = true;
+                    self.scan_started_at = Instant::now();
                 }
             }
             (SettingsTab::PowerCool, 1) => {
@@ -1724,7 +1941,7 @@ impl<'a> AppState<'a> {
                 self.screen_off = true;
             }
             (SettingsTab::Controls, 5) => {
-                let _ = ipc.request(&ClientRequest::Shutdown);
+                let _ = ipc.request(&ClientRequest::ShutdownDaemon);
                 self.set_toast("Daemon stopped");
             }
             _ => {}
@@ -2084,7 +2301,9 @@ impl<'a> AppState<'a> {
                             self.tracks = v;
                             self.loaded_lyrics_track = 0;
                             self.rebuild_rows();
-                            self.set_toast("Scanning SD card in background...");
+                            self.scan_hidden_to_bg = false;
+                            self.startup_scan_visible = true;
+                            self.scan_started_at = Instant::now();
                         }
                     }
                     5 => {
@@ -2267,6 +2486,16 @@ impl<'a> AppState<'a> {
         let mut animating = false;
         self.asset_worker.poll();
 
+        if self.last_batt_check.elapsed().as_secs() >= 10 {
+            self.last_batt_check = Instant::now();
+            self.battery_bars = read_system_battery_bars();
+        }
+
+        if self.startup_scan_visible {
+            self.scan_sweep_phase = (self.scan_sweep_phase + dt * 3.4) % (2.0 * PI as f32);
+            animating = true;
+        }
+
         if self.seeking_active && self.seek_hide_at.elapsed().as_secs_f32() > 1.8 {
             self.seeking_active = false;
         }
@@ -2413,15 +2642,38 @@ impl<'a> AppState<'a> {
             animating = true;
         }
 
-        // Cassette & Vinyl rotation + VU Ballistics at 60fps when playing
+        // Cassette & Vinyl rotation + Tonearm sweep + VU Ballistics at 60fps
         if self.daemon.is_playing && self.np_mode == NowPlayingMode::Cassette {
             self.cassette_angle = (self.cassette_angle + f64::from(dt) * 1.8) % (2.0 * PI);
             animating = true;
         }
-        if self.daemon.is_playing && self.np_mode == NowPlayingMode::VinylTurntable {
-            // 33⅓ RPM = 3.49 rad/s
-            self.vinyl_angle = (self.vinyl_angle + f64::from(dt) * 3.49) % (2.0 * PI);
+        let playing_vinyl = self.daemon.is_playing && self.np_mode == NowPlayingMode::VinylTurntable;
+        if playing_vinyl {
+            self.vinyl_rpm_factor = (self.vinyl_rpm_factor + f64::from(dt) * 2.8).min(1.0);
+        } else {
+            self.vinyl_rpm_factor = (self.vinyl_rpm_factor - f64::from(dt) * 1.9).max(0.0);
+        }
+        if self.vinyl_rpm_factor > 0.001 && self.np_mode == NowPlayingMode::VinylTurntable {
+            // 33⅓ RPM = 3.49 rad/s (~200 deg/s) with smooth spin-up / spin-down inertia
+            self.vinyl_angle =
+                (self.vinyl_angle + f64::from(dt) * 3.49 * self.vinyl_rpm_factor) % (2.0 * PI);
             animating = true;
+        }
+        let dur_ms_v = self.daemon.duration_ms.max(1);
+        let frac_v = (self.smooth_pos_ms() as f64 / dur_ms_v as f64).clamp(0.0, 1.0);
+        let target_arm = if playing_vinyl {
+            1.78 + 0.37 * frac_v
+        } else {
+            1.48
+        };
+        let arm_diff = target_arm - self.tonearm_angle;
+        if arm_diff.abs() > 0.0015 {
+            self.tonearm_angle += arm_diff * (f64::from(dt) * 7.5).min(1.0);
+            if self.np_mode == NowPlayingMode::VinylTurntable {
+                animating = true;
+            }
+        } else {
+            self.tonearm_angle = target_arm;
         }
         self.vu_ballistics.step(
             dt,
@@ -2431,13 +2683,23 @@ impl<'a> AppState<'a> {
             self.daemon.vu_peak_r,
         );
 
+        let theatre_orbital = self.np_mode == NowPlayingMode::TheatreView
+            && self.theme.def().supports_album_blur
+            && self.cover.raw_cover.is_some();
         if self.screen == Screen::NowPlaying
             && !self.screen_off
-            && !self.eco_mode
-            && self.backdrop_style == BackdropStyle::SpicyBlurredMotion
-            && self.np_mode != NowPlayingMode::Cassette
+            && (theatre_orbital
+                || (!self.eco_mode
+                    && self.backdrop_style == BackdropStyle::SpicyBlurredMotion
+                    && self.np_mode != NowPlayingMode::Cassette))
         {
             self.orbital_time += dt;
+            animating = true;
+        }
+        if self.screen == Screen::NowPlaying
+            && self.np_mode == NowPlayingMode::TheatreView
+            && self.theatre_wake_at.elapsed().as_secs_f32() < 3.2
+        {
             animating = true;
         }
 
@@ -2479,11 +2741,29 @@ impl<'a> AppState<'a> {
         let th = self.theme.colors();
         canvas.set_blend_mode(BlendMode::Blend);
         canvas.set_clip_rect(Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)));
+
+        if self.startup_scan_visible {
+            let s = *i18n::strings(self.language);
+            render_startup_scan_view(
+                canvas,
+                fonts,
+                &self.daemon,
+                &s,
+                self.scan_sweep_phase,
+                &th,
+            );
+            canvas.set_clip_rect(None);
+            return;
+        }
+
         canvas.set_draw_color(th.bg_base);
         let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
 
         match self.screen {
-            Screen::Library => self.render_library(canvas, fonts, icons),
+            Screen::Library => {
+                self.render_library(canvas, fonts, icons);
+                self.render_top_power_button(canvas, icons, &th);
+            }
             Screen::NowPlaying => self.render_now_playing(canvas, fonts, icons),
         }
 
@@ -2493,6 +2773,7 @@ impl<'a> AppState<'a> {
             OverlayModal::Theme { row } => self.render_theme_modal(canvas, fonts, *row),
             OverlayModal::Settings { tab, row } => self.render_settings_modal(canvas, fonts, *tab, *row),
             OverlayModal::ContextMenu { row } => self.render_context_modal(canvas, fonts, *row),
+            OverlayModal::ExitConfirm { row } => self.render_exit_confirm_modal(canvas, fonts, *row),
             OverlayModal::SortSearch {
                 mode_search,
                 kbd_row,
@@ -2561,7 +2842,7 @@ impl<'a> AppState<'a> {
         let _ = canvas.fill_rect(Rect::new(if self.sidebar_focused { 62 } else { 63 }, 0, if self.sidebar_focused { 2 } else { 1 }, WIN_H as u32));
 
         for (i, tab) in LibraryTab::ALL.iter().enumerate() {
-            let y = 36 + i as i32 * 56;
+            let y = 66 + i as i32 * 52;
             let active = *tab == self.lib_tab;
             let focused = self.sidebar_focused && self.sidebar_idx == i;
             if focused {
@@ -2710,8 +2991,14 @@ impl<'a> AppState<'a> {
         fonts.draw_text(canvas, FontFace::InterRegular, 14, &sub, header_x, 78, th.text_muted);
 
         // Visible clickable Theme selector pill in Library top-right
-        let theme_lbl = format!("{}: {}", s.theme_label, self.theme.label());
-        let tp_w = (fonts.measure_width(FontFace::InterSemiBold, 13.0, &theme_lbl) as i32 + 40).max(168);
+        let theme_lbl = truncate_to_width(
+            fonts,
+            FontFace::InterSemiBold,
+            13,
+            &format!("{}: {}", s.theme_label, self.theme.label()),
+            270,
+        );
+        let tp_w = (fonts.measure_width(FontFace::InterSemiBold, 13.0, &theme_lbl) as i32 + 44).max(168);
         let tp_x = WIN_W - tp_w - 28;
         fill_rounded_rect_aa(canvas, tp_x, 36, tp_w, 34, 17, th.pill_bg);
         draw_rounded_border(canvas, tp_x, 36, tp_w, 34, 17, th.border_subtle);
@@ -2791,23 +3078,25 @@ impl<'a> AppState<'a> {
                             if selected { th.accent } else { th.text_muted },
                         );
                         let t_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 16, title, 780);
-                        fonts.draw_text(
+                        fonts.draw_text_centered_y(
                             canvas,
                             FontFace::InterSemiBold,
                             16,
                             &t_fit,
                             142,
-                            ry + 8,
+                            ry + 5,
+                            22,
                             th.text_primary,
                         );
                         let s_fit = truncate_to_width(fonts, FontFace::InterRegular, 13, subtitle, 780);
-                        fonts.draw_text(
+                        fonts.draw_text_centered_y(
                             canvas,
                             FontFace::InterRegular,
                             13,
                             &s_fit,
                             142,
-                            ry + 30,
+                            ry + 27,
+                            20,
                             th.text_muted,
                         );
                     }
@@ -2817,47 +3106,52 @@ impl<'a> AppState<'a> {
                             let title_col = if is_cur { th.accent } else { th.text_primary };
                             let max_text_w = if tr.is_hires { 650 } else { 730 };
                             let t_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 16, &tr.title, max_text_w);
-                            fonts.draw_text(
+                            fonts.draw_text_centered_y(
                                 canvas,
                                 FontFace::InterSemiBold,
                                 16,
                                 &t_fit,
                                 106,
-                                ry + 8,
+                                ry + 5,
+                                22,
                                 title_col,
                             );
                             let sub = format!("{} · {}", tr.display_artist, tr.album);
                             let s_fit = truncate_to_width(fonts, FontFace::InterRegular, 13, &sub, max_text_w);
-                            fonts.draw_text(
+                            fonts.draw_text_centered_y(
                                 canvas,
                                 FontFace::InterRegular,
                                 13,
                                 &s_fit,
                                 106,
-                                ry + 30,
+                                ry + 27,
+                                20,
                                 th.text_muted,
                             );
                             if tr.is_hires {
-                                fill_rounded_rect_aa(canvas, WIN_W - 210, ry + 16, 58, 22, 11, th.pill_bg);
-                                draw_rounded_border(canvas, WIN_W - 210, ry + 16, 58, 22, 11, th.border_subtle);
-                                fonts.draw_text(
+                                fill_rounded_rect_aa(canvas, WIN_W - 210, ry + 16, 60, 22, 11, th.pill_bg);
+                                draw_rounded_border(canvas, WIN_W - 210, ry + 16, 60, 22, 11, th.border_subtle);
+                                fonts.draw_text_centered_xy(
                                     canvas,
                                     FontFace::JetBrainsMono,
                                     10,
                                     "HI-RES",
-                                    WIN_W - 199,
-                                    ry + 21,
+                                    WIN_W - 210,
+                                    ry + 16,
+                                    60,
+                                    22,
                                     th.accent_secondary,
                                 );
                             }
                             let dur = format_ms(tr.duration_ms);
-                            fonts.draw_text(
+                            fonts.draw_text_right_centered_y(
                                 canvas,
                                 FontFace::JetBrainsMono,
                                 13,
                                 &dur,
-                                WIN_W - 110,
-                                ry + 19,
+                                WIN_W - 48,
+                                ry + 2,
+                                50,
                                 th.text_muted,
                             );
                         }
@@ -2882,23 +3176,25 @@ impl<'a> AppState<'a> {
             }
 
             let mp_title = truncate_to_width(fonts, FontFace::InterSemiBold, 15, &tr.title, 330);
-            fonts.draw_text(
+            fonts.draw_text_centered_y(
                 canvas,
                 FontFace::InterSemiBold,
                 15,
                 &mp_title,
                 132,
-                WIN_H - 84,
+                WIN_H - 87,
+                22,
                 th.text_primary,
             );
             let mp_art = truncate_to_width(fonts, FontFace::InterRegular, 12, &tr.display_artist, 330);
-            fonts.draw_text(
+            fonts.draw_text_centered_y(
                 canvas,
                 FontFace::InterRegular,
                 12,
                 &mp_art,
                 132,
-                WIN_H - 63,
+                WIN_H - 65,
+                20,
                 th.text_muted,
             );
 
@@ -2923,6 +3219,85 @@ impl<'a> AppState<'a> {
 
     fn render_orbital_backdrop(&mut self, canvas: &mut Canvas<Window>, is_fullscreen: bool) {
         let th = self.theme.colors();
+        let force_theatre_orbital = self.np_mode == NowPlayingMode::TheatreView
+            && self.theme.def().supports_album_blur
+            && self.cover.raw_cover.is_some();
+
+        if force_theatre_orbital
+            || (self.backdrop_style == BackdropStyle::SpicyBlurredMotion && !self.eco_mode)
+        {
+            canvas.set_draw_color(th.bg_base);
+            let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+            let t = self.orbital_time;
+            // Layer 1: 1.65x scale, +0.04 rad/s rotation + Lissajous drift
+            let size1 = (WIN_W as f32 * 1.65).round() as u32;
+            let dx1 = (t * 0.25).sin() * 45.0;
+            let dy1 = (t * 0.20).cos() * 35.0;
+            let cx1 = (WIN_W as f32 * 0.5 + dx1).round() as i32;
+            let cy1 = (WIN_H as f32 * 0.5 + dy1).round() as i32;
+            let angle1 = f64::from(t * 0.04).to_degrees();
+            self.cover.orbital_64.set_alpha_mod(255);
+            let _ = canvas.copy_ex(
+                &self.cover.orbital_64,
+                None,
+                Some(Rect::new(
+                    cx1 - (size1 as i32 / 2),
+                    cy1 - (size1 as i32 / 2),
+                    size1,
+                    size1,
+                )),
+                angle1,
+                None,
+                false,
+                false,
+            );
+
+            // Layer 2: 1.85x scale, -0.03 rad/s counter-rotation at alpha=110
+            let size2 = (WIN_W as f32 * 1.85).round() as u32;
+            let dx2 = (t * 0.18).cos() * -35.0;
+            let dy2 = (t * 0.22).sin() * 30.0;
+            let cx2 = (WIN_W as f32 * 0.5 + dx2).round() as i32;
+            let cy2 = (WIN_H as f32 * 0.5 + dy2).round() as i32;
+            let angle2 = -f64::from(t * 0.03).to_degrees();
+            self.cover.orbital_64.set_alpha_mod(110);
+            let _ = canvas.copy_ex(
+                &self.cover.orbital_64,
+                None,
+                Some(Rect::new(
+                    cx2 - (size2 as i32 / 2),
+                    cy2 - (size2 as i32 / 2),
+                    size2,
+                    size2,
+                )),
+                angle2,
+                None,
+                false,
+                false,
+            );
+            self.cover.orbital_64.set_alpha_mod(255);
+
+            // Adaptive Luminance Scrim + backdrop_dimming (default 55%) ensuring crisp lyric contrast
+            let lum = self.cover.avg_luminance;
+            let base_scrim = if lum > 0.55 {
+                140_u8
+            } else if lum > 0.35 {
+                112_u8
+            } else {
+                89_u8
+            };
+            let user_scrim =
+                ((f32::from(self.ui_cfg.backdrop_dimming) / 100.0) * 255.0).round() as u8;
+            let scrim_a = if is_fullscreen {
+                base_scrim.max(self.lyrics_blur.scrim_alpha()).max(user_scrim)
+            } else {
+                base_scrim.max(user_scrim)
+            };
+            canvas.set_draw_color(Color::RGBA(6, 6, 12, scrim_a));
+            let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+            return;
+        }
+
         match self.backdrop_style {
             BackdropStyle::SolidThemeColor => {
                 canvas.set_draw_color(th.bg_base);
@@ -2952,7 +3327,7 @@ impl<'a> AppState<'a> {
                     }
                 }
             }
-            BackdropStyle::SpicyBlurredMotion if self.eco_mode => {
+            BackdropStyle::SpicyBlurredMotion => {
                 // Eco Mode: fast single-pass 1024x768 pre-blurred backdrop (7x less GPU fillrate)
                 let bg_tex = if is_fullscreen {
                     &self.cover.backdrop_full
@@ -2976,77 +3351,6 @@ impl<'a> AppState<'a> {
                     let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
                 }
             }
-            BackdropStyle::SpicyBlurredMotion => {
-                canvas.set_draw_color(th.bg_base);
-                let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
-
-                let t = self.orbital_time;
-                // Layer 1: 1.65x scale, +0.04 rad/s rotation + Lissajous drift
-                let size1 = (WIN_W as f32 * 1.65).round() as u32;
-                let dx1 = (t * 0.25).sin() * 45.0;
-                let dy1 = (t * 0.20).cos() * 35.0;
-                let cx1 = (WIN_W as f32 * 0.5 + dx1).round() as i32;
-                let cy1 = (WIN_H as f32 * 0.5 + dy1).round() as i32;
-                let angle1 = f64::from(t * 0.04).to_degrees();
-                self.cover.orbital_64.set_alpha_mod(255);
-                let _ = canvas.copy_ex(
-                    &self.cover.orbital_64,
-                    None,
-                    Some(Rect::new(
-                        cx1 - (size1 as i32 / 2),
-                        cy1 - (size1 as i32 / 2),
-                        size1,
-                        size1,
-                    )),
-                    angle1,
-                    None,
-                    false,
-                    false,
-                );
-
-                // Layer 2: 1.85x scale, -0.03 rad/s counter-rotation at alpha=110
-                let size2 = (WIN_W as f32 * 1.85).round() as u32;
-                let dx2 = (t * 0.18).cos() * -35.0;
-                let dy2 = (t * 0.22).sin() * 30.0;
-                let cx2 = (WIN_W as f32 * 0.5 + dx2).round() as i32;
-                let cy2 = (WIN_H as f32 * 0.5 + dy2).round() as i32;
-                let angle2 = -f64::from(t * 0.03).to_degrees();
-                self.cover.orbital_64.set_alpha_mod(110);
-                let _ = canvas.copy_ex(
-                    &self.cover.orbital_64,
-                    None,
-                    Some(Rect::new(
-                        cx2 - (size2 as i32 / 2),
-                        cy2 - (size2 as i32 / 2),
-                        size2,
-                        size2,
-                    )),
-                    angle2,
-                    None,
-                    false,
-                    false,
-                );
-                self.cover.orbital_64.set_alpha_mod(255);
-
-                // Adaptive Luminance Scrim (0.35..0.55) ensuring crisp white lyric contrast
-                let lum = self.cover.avg_luminance;
-                let base_scrim = if lum > 0.55 {
-                    140_u8
-                } else if lum > 0.35 {
-                    112_u8
-                } else {
-                    89_u8
-                };
-                let user_scrim =
-                    ((f32::from(self.ui_cfg.backdrop_dimming) / 100.0) * 255.0).round() as u8;
-                let scrim_a = if is_fullscreen {
-                    base_scrim.max(self.lyrics_blur.scrim_alpha()).max(user_scrim)
-                } else {
-                    base_scrim.max(user_scrim)
-                };
-                canvas.set_draw_color(Color::RGBA(6, 6, 12, scrim_a));
-                let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
-            }
         }
     }
 
@@ -3069,7 +3373,14 @@ impl<'a> AppState<'a> {
                 if let Some(tr) = self.current_track().cloned() {
                     let th = self.theme.colors();
                     let pos_ms = self.lyrics_pos_ms();
-                    let wake = self.theatre_wake_at.elapsed().as_secs() < 3;
+                    let elapsed = self.theatre_wake_at.elapsed().as_secs_f32();
+                    let wake_alpha = if elapsed >= 3.0 {
+                        0
+                    } else if elapsed >= 2.5 {
+                        (((3.0 - elapsed) / 0.5) * 255.0).round() as u8
+                    } else {
+                        255
+                    };
                     render_theatre_view(
                         canvas,
                         fonts,
@@ -3077,7 +3388,9 @@ impl<'a> AppState<'a> {
                         &tr,
                         &self.lyrics,
                         pos_ms,
-                        wake,
+                        self.daemon.duration_ms,
+                        self.daemon.is_playing,
+                        wake_alpha,
                         &th,
                     );
                 }
@@ -3124,6 +3437,9 @@ impl<'a> AppState<'a> {
                         pos_ms,
                         self.daemon.duration_ms,
                         self.vinyl_angle,
+                        self.tonearm_angle,
+                        self.disc_style,
+                        self.daemon.is_playing,
                         &th,
                     );
                 }
@@ -3233,13 +3549,14 @@ impl<'a> AppState<'a> {
         let bw = fonts.measure_width(FontFace::JetBrainsMono, 11.0, &badge_text) as i32 + 22;
         fill_rounded_rect_aa(canvas, art_x, meta_y + 66, bw, 24, 12, th.pill_bg);
         draw_rounded_border(canvas, art_x, meta_y + 66, bw, 24, 12, th.border_subtle);
-        fonts.draw_text_centered_y(
+        fonts.draw_text_centered_xy(
             canvas,
             FontFace::JetBrainsMono,
             11,
             &badge_text,
-            art_x + 11,
+            art_x,
             meta_y + 66,
+            bw,
             24,
             th.text_muted,
         );
@@ -3320,24 +3637,25 @@ impl<'a> AppState<'a> {
             self.daemon.duration_ms,
             &th,
         );
-        fonts.draw_text(
+        fonts.draw_text_centered_y(
             canvas,
             FontFace::JetBrainsMono,
             12,
             &format_ms(pos_ms),
             art_x,
-            bar_y + 12,
+            bar_y + 10,
+            20,
             th.text_muted,
         );
         let dur_s = format_ms(self.daemon.duration_ms);
-        let dur_w = fonts.measure_width(FontFace::JetBrainsMono, 12.0, &dur_s) as i32;
-        fonts.draw_text(
+        fonts.draw_text_right_centered_y(
             canvas,
             FontFace::JetBrainsMono,
             12,
             &dur_s,
-            art_x + 340 - dur_w,
-            bar_y + 12,
+            art_x + 340,
+            bar_y + 10,
+            20,
             th.text_muted,
         );
 
@@ -3379,8 +3697,8 @@ impl<'a> AppState<'a> {
             20,
             th.text_muted,
         );
-        let vbar_x = art_x + 64;
-        let vbar_w = 148;
+        let vbar_x = art_x + 68;
+        let vbar_w = 136;
         let vbar_y = vol_y + 8;
         fill_rounded_rect_aa(canvas, vbar_x, vbar_y, vbar_w, 4, 2, th.pill_bg);
         let vfill = ((f32::from(vbar_w as u16) * self.daemon.volume.clamp(0.0, 1.0)).round() as i32)
@@ -3403,13 +3721,12 @@ impl<'a> AppState<'a> {
         } else {
             ACCENT_AMBER
         };
-        let pw = fonts.measure_width(FontFace::JetBrainsMono, 11.0, &peak_str) as i32;
-        fonts.draw_text_centered_y(
+        fonts.draw_text_right_centered_y(
             canvas,
             FontFace::JetBrainsMono,
             11,
             &peak_str,
-            art_x + 340 - pw,
+            art_x + 340,
             vol_y,
             20,
             peak_col,
@@ -3456,13 +3773,14 @@ impl<'a> AppState<'a> {
         let bx = WIN_W - bw - 28;
         fill_rounded_rect_aa(canvas, bx, 16, bw, 24, 12, th.pill_bg);
         draw_rounded_border(canvas, bx, 16, bw, 24, 12, th.border_subtle);
-        fonts.draw_text_centered_y(
+        fonts.draw_text_centered_xy(
             canvas,
             FontFace::JetBrainsMono,
             11,
             &badge,
-            bx + 11,
+            bx,
             16,
+            bw,
             24,
             th.text_muted,
         );
@@ -3473,13 +3791,14 @@ impl<'a> AppState<'a> {
         self.hud_theme_rect = Rect::new(tx, 15, tw as u32, 26);
         fill_rounded_rect_aa(canvas, tx, 15, tw, 26, 13, th.pill_bg);
         draw_rounded_border(canvas, tx, 15, tw, 26, 13, th.border_subtle);
-        fonts.draw_text_centered_y(
+        fonts.draw_text_centered_xy(
             canvas,
             FontFace::InterSemiBold,
             12,
             &theme_pill,
-            tx + 12,
+            tx,
             15,
+            tw,
             26,
             th.accent,
         );
@@ -3490,36 +3809,39 @@ impl<'a> AppState<'a> {
         self.hud_blur_rect = Rect::new(blx, 15, blw as u32, 26);
         fill_rounded_rect_aa(canvas, blx, 15, blw, 26, 13, th.pill_bg);
         draw_rounded_border(canvas, blx, 15, blw, 26, 13, th.border_subtle);
-        fonts.draw_text_centered_y(
+        fonts.draw_text_centered_xy(
             canvas,
             FontFace::InterSemiBold,
             12,
             &blur_pill,
-            blx + 12,
+            blx,
             15,
+            blw,
             26,
             th.text_primary,
         );
 
         let title_max_w = (blx - 94).max(120) as u32;
         let t_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 16, &tr.title, title_max_w);
-        fonts.draw_text(
+        fonts.draw_text_centered_y(
             canvas,
             FontFace::InterSemiBold,
             16,
             &t_fit,
             78,
-            10,
+            7,
+            22,
             th.text_primary,
         );
         let a_fit = truncate_to_width(fonts, FontFace::InterRegular, 12, &tr.display_artist, title_max_w);
-        fonts.draw_text(
+        fonts.draw_text_centered_y(
             canvas,
             FontFace::InterRegular,
             12,
             &a_fit,
             78,
-            32,
+            29,
+            19,
             th.text_muted,
         );
 
@@ -3760,106 +4082,143 @@ impl<'a> AppState<'a> {
         let Some(tr) = self.current_track().cloned() else {
             return;
         };
-
         let th = self.theme.colors();
-        // Shell palette by audio quality
-        let (shell_col, accent_col, tape_label) = if tr.bit_depth > 16 || tr.sample_rate > 48000 {
-            (th.bg_elevated, ACCENT_AMBER, "TYPE IV · METAL HI-RES")
-        } else if tr.codec == "FLAC" || tr.codec == "WAV" || tr.codec == "ALAC" {
-            (th.bg_card, th.accent_secondary, "TYPE II · CHROME LOSSLESS")
-        } else {
-            (th.bg_card, th.text_primary, "TYPE I · NORMAL")
-        };
-
-        let cw = 540;
-        let ch = 336;
-        let cx = (WIN_W - cw) / 2;
-        let cy = 128;
-
-        // Cassette shell
-        fill_rounded_rect_aa(canvas, cx, cy, cw, ch, 18, shell_col);
-        draw_rounded_border(canvas, cx, cy, cw, ch, 18, th.border_subtle);
-        // Top label strip
-        fill_rounded_rect_aa(canvas, cx + 28, cy + 28, cw - 56, 86, 10, th.pill_bg);
-        canvas.set_draw_color(accent_col);
-        let _ = canvas.fill_rect(Rect::new(cx + 28, cy + 28, (cw - 56) as u32, 4));
-
-        fonts.draw_text(
+        let pos_ms = self.smooth_pos_ms();
+        self.cassette_heart_rect = render_cassette_view(
             canvas,
-            FontFace::JetBrainsMono,
-            11,
-            tape_label,
-            cx + 44,
-            cy + 44,
-            accent_col,
+            fonts,
+            icons,
+            &tr,
+            &self.daemon,
+            pos_ms,
+            self.cassette_angle,
+            self.seeking_active,
+            self.cassette_finish,
+            self.language,
+            self.battery_bars,
+            self.tracks.len(),
+            &th,
         );
-        let title_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 20, &tr.title, (cw - 88) as u32);
+    }
+
+    fn render_top_power_button(
+        &self,
+        canvas: &mut Canvas<Window>,
+        icons: &mut IconSet<'a>,
+        th: &ThemeColors,
+    ) {
+        let focused = self.top_power_focused && self.screen == Screen::Library;
+        if focused {
+            fill_rounded_rect_aa(
+                canvas,
+                12,
+                12,
+                40,
+                40,
+                11,
+                Color::RGBA(th.accent.r, th.accent.g, th.accent.b, 72),
+            );
+            draw_rounded_border(canvas, 12, 12, 40, 40, 11, th.accent);
+        }
+        let icon_col = if focused { th.accent } else { th.text_muted };
+        draw_icon(canvas, icons, "power", 24, 20, 20, icon_col);
+    }
+
+    fn render_exit_confirm_modal(
+        &mut self,
+        canvas: &mut Canvas<Window>,
+        fonts: &mut FontEngine<'a>,
+        row: usize,
+    ) {
+        let th = self.theme.colors();
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 178));
+        let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
+
+        let mx = 252_i32;
+        let my = 229_i32;
+        let mw = 520_i32;
+        let mh = 310_i32;
+        fill_rounded_rect_aa(canvas, mx, my, mw, mh, 16, th.bg_elevated);
+        draw_rounded_border(canvas, mx, my, mw, mh, 16, th.border_subtle);
+
+        let s = i18n::strings(self.language);
         fonts.draw_text(
             canvas,
-            FontFace::InterSemiBold,
-            20,
-            &title_fit,
-            cx + 44,
-            cy + 68,
+            FontFace::InterBold,
+            18,
+            s.exit_modal_title,
+            mx + 24,
+            my + 18,
             th.text_primary,
         );
 
-        // Tape window
-        fill_rounded_rect_aa(canvas, cx + 88, cy + 146, cw - 176, 98, 12, th.bg_base);
-        draw_rounded_border(canvas, cx + 88, cy + 146, cw - 176, 98, 12, th.border_subtle);
+        let options = [
+            (s.exit_keep_bg_title, s.exit_keep_bg_desc, th.accent),
+            (s.exit_stop_all_title, s.exit_stop_all_desc, Color::RGB(230, 57, 70)),
+            (s.exit_cancel_title, s.exit_cancel_desc, th.text_primary),
+        ];
 
-        // Rotating Left & Right Reels
-        let left_rx = cx + 160;
-        let right_rx = cx + cw - 160;
-        let reel_y = cy + 195;
-        draw_cassette_reel(canvas, left_rx, reel_y, 34, self.cassette_angle, accent_col, th.bg_base);
-        draw_cassette_reel(canvas, right_rx, reel_y, 34, self.cassette_angle, accent_col, th.bg_base);
+        for (i, (title, desc, highlight)) in options.iter().enumerate() {
+            let ry = my + 58 + i as i32 * 78;
+            let sel = i == row;
+            fill_rounded_rect_aa(
+                canvas,
+                mx + 24,
+                ry,
+                mw - 48,
+                70,
+                12,
+                if sel { th.bg_card } else { th.pill_bg },
+            );
+            draw_rounded_border(
+                canvas,
+                mx + 24,
+                ry,
+                mw - 48,
+                70,
+                12,
+                if sel { *highlight } else { th.border_subtle },
+            );
+            if sel {
+                fill_rounded_rect_aa(canvas, mx + 24, ry + 14, 3, 42, 1, *highlight);
+            }
+            fonts.draw_text_centered_y(
+                canvas,
+                FontFace::InterSemiBold,
+                14,
+                title,
+                mx + 40,
+                ry + 7,
+                22,
+                if sel { th.text_primary } else { th.text_muted },
+            );
 
-        // Bottom trapezoid bridge
-        fill_rounded_rect_aa(canvas, cx + 130, cy + 276, cw - 260, 44, 8, th.bg_base);
-
-        // Track metadata & progress below cassette
-        let art_fit = truncate_to_width(fonts, FontFace::InterRegular, 16, &tr.display_artist, 310);
-        fonts.draw_text(
-            canvas,
-            FontFace::InterRegular,
-            16,
-            &art_fit,
-            cx + 28,
-            cy + ch + 32,
-            th.text_muted,
-        );
-
-        let badge = format!(
-            "{}-BIT / {:.1}KHZ {}",
-            tr.bit_depth,
-            f64::from(tr.sample_rate) / 1000.0,
-            tr.codec
-        );
-        let bw = fonts.measure_width(FontFace::JetBrainsMono, 12.0, &badge) as i32;
-        fonts.draw_text(
-            canvas,
-            FontFace::JetBrainsMono,
-            12,
-            &badge,
-            cx + cw - 28 - bw,
-            cy + ch + 35,
-            accent_col,
-        );
-
-        let pos_ms = self.smooth_pos_ms();
-        draw_progress_bar(
-            canvas,
-            cx + 28,
-            cy + ch + 70,
-            cw - 56,
-            pos_ms,
-            self.daemon.duration_ms,
-            self.seeking_active,
-            &th,
-        );
-        let pp = if self.daemon.is_playing { "pause" } else { "play" };
-        draw_icon(canvas, icons, pp, 24, WIN_W / 2 - 12, cy + ch + 90, th.text_primary);
+            // Wrap sub-description up to 2 clean lines within 444px width
+            let max_w = (mw - 80) as u32;
+            let (line1, line2) = wrap_two_lines(fonts, FontFace::InterRegular, 11, desc, max_w);
+            fonts.draw_text_centered_y(
+                canvas,
+                FontFace::InterRegular,
+                11,
+                &line1,
+                mx + 40,
+                ry + 30,
+                17,
+                th.text_muted,
+            );
+            if !line2.is_empty() {
+                fonts.draw_text_centered_y(
+                    canvas,
+                    FontFace::InterRegular,
+                    11,
+                    &line2,
+                    mx + 40,
+                    ry + 47,
+                    17,
+                    th.text_muted,
+                );
+            }
+        }
     }
 
     fn render_settings_modal(
@@ -3874,9 +4233,9 @@ impl<'a> AppState<'a> {
         let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
 
         let mx = 132;
-        let my = 84;
+        let my = 62;
         let mw = 760;
-        let mh = 580;
+        let mh = 626;
         fill_rounded_rect_aa(canvas, mx, my, mw, mh, 18, th.bg_elevated);
         draw_rounded_border(canvas, mx, my, mw, mh, 18, th.border_subtle);
 
@@ -4169,6 +4528,18 @@ impl<'a> AppState<'a> {
                     format!("{:+} dB", self.ui_cfg.visualizer_sens_db),
                     None,
                 ),
+                (
+                    s.cassette_finish_label,
+                    s.cassette_finish_desc,
+                    self.cassette_finish.label(self.language).to_string(),
+                    None,
+                ),
+                (
+                    s.disc_style_label,
+                    s.disc_style_desc,
+                    self.disc_style.label(self.language).to_string(),
+                    None,
+                ),
             ],
             SettingsTab::Lyrics => vec![
                 (
@@ -4323,7 +4694,7 @@ impl<'a> AppState<'a> {
         };
 
         for (i, (title, desc, val, toggle_opt)) in rows_data.iter().enumerate() {
-            let ry = my + 138 + i as i32 * 48;
+            let ry = my + 132 + i as i32 * 47;
             let sel = i == row;
             fill_rounded_rect_aa(
                 canvas,
@@ -4344,23 +4715,38 @@ impl<'a> AppState<'a> {
                 if sel { th.accent } else { th.border_subtle },
             );
 
-            fonts.draw_text(
+            let val_fit = if toggle_opt.is_none() {
+                truncate_to_width(fonts, FontFace::JetBrainsMono, 12, val, 210)
+            } else {
+                String::new()
+            };
+            let right_reserved = if toggle_opt.is_some() {
+                72
+            } else {
+                fonts.measure_width(FontFace::JetBrainsMono, 12.0, &val_fit) as i32 + 28
+            };
+            let left_max_w = (rw - 28 - right_reserved).max(120) as u32;
+            let title_fit = truncate_to_width(fonts, FontFace::InterSemiBold, 14, title, left_max_w);
+            let desc_fit = truncate_to_width(fonts, FontFace::InterRegular, 11, desc, left_max_w);
+
+            fonts.draw_text_centered_y(
                 canvas,
                 FontFace::InterSemiBold,
                 14,
-                title,
+                &title_fit,
                 rx + 14,
-                ry + 6,
+                ry + 3,
+                21,
                 if sel { th.text_primary } else { th.text_muted },
             );
-            let desc_fit = truncate_to_width(fonts, FontFace::InterRegular, 11, desc, (rw - 190) as u32);
-            fonts.draw_text(
+            fonts.draw_text_centered_y(
                 canvas,
                 FontFace::InterRegular,
                 11,
                 &desc_fit,
                 rx + 14,
-                ry + 25,
+                ry + 22,
+                19,
                 th.text_dim,
             );
 
@@ -4369,7 +4755,7 @@ impl<'a> AppState<'a> {
                 let sw = 44;
                 let sh = 24;
                 let sx = rx + rw - sw - 14;
-                let sy = ry + 12;
+                let sy = ry + 10;
                 fill_rounded_rect_aa(
                     canvas,
                     sx,
@@ -4382,15 +4768,14 @@ impl<'a> AppState<'a> {
                 let knob_x = if *on { sx + sw - 21 } else { sx + 3 };
                 fill_rounded_rect_aa(canvas, knob_x, sy + 3, 18, 18, 9, th.text_primary);
             } else {
-                let vw = fonts.measure_width(FontFace::JetBrainsMono, 12.0, val) as i32;
-                fonts.draw_text_centered_y(
+                fonts.draw_text_right_centered_y(
                     canvas,
                     FontFace::JetBrainsMono,
                     12,
-                    val,
-                    rx + rw - vw - 16,
+                    &val_fit,
+                    rx + rw - 14,
                     ry,
-                    48,
+                    44,
                     if sel { th.accent } else { th.text_primary },
                 );
             }
@@ -4418,14 +4803,29 @@ impl<'a> AppState<'a> {
         fonts.draw_text(canvas, FontFace::InterBold, 22, &header, mx + 26, my + 20, th.text_primary);
 
         // 6 Category Pills
+        let pill_metrics: Vec<(&str, i32)> = ThemeCategory::ALL
+            .iter()
+            .map(|cat| {
+                let lbl = match self.language {
+                    Language::En => cat.label_en(),
+                    Language::Vi => cat.label_vi(),
+                };
+                let tw = fonts.measure_width(FontFace::InterSemiBold, 11.0, lbl) as i32;
+                (lbl, tw + 20)
+            })
+            .collect();
+        let total_pills_w: i32 =
+            pill_metrics.iter().map(|(_, pw)| *pw).sum::<i32>() + (pill_metrics.len() as i32 - 1) * 8;
+        let max_row_w = mw - 48;
+        let gap = if total_pills_w > max_row_w { 5 } else { 8 };
         let mut cx = mx + 24;
-        for cat in ThemeCategory::ALL {
-            let lbl = match self.language {
-                Language::En => cat.label_en(),
-                Language::Vi => cat.label_vi(),
+        for (cat, (lbl, pw_raw)) in ThemeCategory::ALL.iter().zip(pill_metrics.iter()) {
+            let pw = if total_pills_w > max_row_w {
+                *pw_raw - 4
+            } else {
+                *pw_raw
             };
-            let pw = fonts.measure_width(FontFace::InterSemiBold, 11.5, lbl) as i32 + 18;
-            let active_cat = cat == cur_cat;
+            let active_cat = *cat == cur_cat;
             fill_rounded_rect_aa(
                 canvas,
                 cx,
@@ -4435,17 +4835,18 @@ impl<'a> AppState<'a> {
                 13,
                 if active_cat { th.accent } else { th.pill_bg },
             );
-            fonts.draw_text_centered_y(
+            fonts.draw_text_centered_xy(
                 canvas,
                 FontFace::InterSemiBold,
                 11,
                 lbl,
-                cx + 9,
+                cx,
                 my + 58,
+                pw,
                 26,
                 if active_cat { th.bg_base } else { th.text_muted },
             );
-            cx += pw + 8;
+            cx += pw + gap;
         }
 
         // 3-column Color Swatch Card grid for the active category
@@ -4491,23 +4892,32 @@ impl<'a> AppState<'a> {
             fill_rounded_rect_aa(canvas, x + 104, y + 14, 24, 24, 6, tc.text_primary);
 
             if sel {
-                fonts.draw_text(
+                fonts.draw_text_right_centered_y(
                     canvas,
                     FontFace::JetBrainsMono,
                     10,
                     "ACTIVE",
-                    x + card_w - 58,
-                    y + 18,
+                    x + card_w - 14,
+                    y + 14,
+                    24,
                     tc.accent,
                 );
             }
-            fonts.draw_text(
-                canvas,
+            let name_fit = truncate_to_width(
+                fonts,
                 FontFace::InterSemiBold,
                 14,
                 tdef.name,
+                (card_w - 28) as u32,
+            );
+            fonts.draw_text_centered_y(
+                canvas,
+                FontFace::InterSemiBold,
+                14,
+                &name_fit,
                 x + 14,
-                y + 52,
+                y + 48,
+                30,
                 tc.text_primary,
             );
         }
@@ -4577,22 +4987,31 @@ impl<'a> AppState<'a> {
                 fill_rounded_rect_aa(canvas, mx + 24, ry, mw - 48, 36, 10, th.bg_card);
                 draw_rounded_border(canvas, mx + 24, ry, mw - 48, 36, 10, th.border_subtle);
             }
-            fonts.draw_text(
-                canvas,
+            let lbl_fit = truncate_to_width(
+                fonts,
                 FontFace::InterSemiBold,
                 15,
                 lbl,
+                (mw - 200).max(120) as u32,
+            );
+            fonts.draw_text_centered_y(
+                canvas,
+                FontFace::InterSemiBold,
+                15,
+                &lbl_fit,
                 mx + 40,
-                ry + 8,
+                ry,
+                36,
                 if sel { th.text_primary } else { th.text_muted },
             );
-            fonts.draw_text(
+            fonts.draw_text_right_centered_y(
                 canvas,
                 FontFace::JetBrainsMono,
                 14,
                 val,
-                mx + mw - 180,
-                ry + 9,
+                mx + mw - 40,
+                ry,
+                36,
                 if sel { th.accent } else { th.text_primary },
             );
         }
@@ -4633,8 +5052,8 @@ impl<'a> AppState<'a> {
             s.jump_to_artist,
             &format!("{cyc_rep} ({})", self.daemon.repeat_mode.label()),
             s.rescan_label,
-            &format!("{}: {}  ◀ ▶", s.theme_label, self.theme.label()),
-            &format!("{}: {}  ◀ ▶", s.blur_label, self.lyrics_blur.label()),
+            &format!("{}: {}  < >", s.theme_label, self.theme.label()),
+            &format!("{}: {}  < >", s.blur_label, self.lyrics_blur.label()),
         ];
 
         for (i, item) in items.iter().enumerate() {
@@ -4644,13 +5063,21 @@ impl<'a> AppState<'a> {
                 fill_rounded_rect_aa(canvas, mx + 20, ry, mw - 40, 38, 10, th.bg_card);
                 draw_rounded_border(canvas, mx + 20, ry, mw - 40, 38, 10, th.border_subtle);
             }
-            fonts.draw_text(
-                canvas,
+            let item_fit = truncate_to_width(
+                fonts,
                 FontFace::InterSemiBold,
                 15,
                 item,
+                (mw - 72).max(120) as u32,
+            );
+            fonts.draw_text_centered_y(
+                canvas,
+                FontFace::InterSemiBold,
+                15,
+                &item_fit,
                 mx + 36,
-                ry + 9,
+                ry,
+                38,
                 if sel { th.accent } else { th.text_primary },
             );
         }
@@ -4693,13 +5120,21 @@ impl<'a> AppState<'a> {
         } else {
             self.search_query.clone()
         };
-        fonts.draw_text(
-            canvas,
+        let q_fit = truncate_to_width(
+            fonts,
             FontFace::InterSemiBold,
             16,
             &q_disp,
+            (mw - 88) as u32,
+        );
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::InterSemiBold,
+            16,
+            &q_fit,
             mx + 44,
-            my + 80,
+            my + 68,
+            44,
             if self.search_query.is_empty() { th.text_dim } else { th.text_primary },
         );
 
@@ -4727,14 +5162,15 @@ impl<'a> AppState<'a> {
                         '-' => "CLR".to_string(),
                         other => other.to_string(),
                     };
-                    let sw = fonts.measure_width(FontFace::JetBrainsMono, 14.0, &s) as i32;
-                    fonts.draw_text(
+                    fonts.draw_text_centered_xy(
                         canvas,
                         FontFace::JetBrainsMono,
                         14,
                         &s,
-                        kx + (48 - sw) / 2,
-                        ky + 15,
+                        kx,
+                        ky,
+                        48,
+                        48,
                         if sel { th.bg_base } else { th.text_primary },
                     );
                 }
@@ -4765,7 +5201,6 @@ impl<'a> AppState<'a> {
         if self.screen == Screen::NowPlaying
             && self.np_mode == NowPlayingMode::TheatreView
             && matches!(self.overlay, OverlayModal::None)
-            && self.theatre_wake_at.elapsed().as_secs() >= 3
         {
             return;
         }
@@ -4775,13 +5210,82 @@ impl<'a> AppState<'a> {
         let col = Color::RGBA(th.text_primary.r, th.text_primary.g, th.text_primary.b, alpha);
 
         let s = i18n::strings(self.language);
-        let hints = match (&self.overlay, self.screen) {
-            (OverlayModal::None, Screen::Library) => s.hint_library,
-            (OverlayModal::None, Screen::NowPlaying) => s.hint_now_playing,
+        let hints = match (&self.overlay, self.screen, self.np_mode, self.language) {
+            (OverlayModal::None, Screen::Library, _, _) => s.hint_library,
+            (OverlayModal::None, Screen::NowPlaying, NowPlayingMode::Cassette, Language::Vi) => {
+                "[A] Phát/Dừng   [L/R] Tua   [X] Yêu thích   [Y] Đổi giao diện   [B] Thư viện"
+            }
+            (OverlayModal::None, Screen::NowPlaying, NowPlayingMode::Cassette, Language::En) => {
+                "[A/Z] Play/Pause   [L/R] Seek   [X/C] Favorite   [Y/V] Switch View   [B/X] Library"
+            }
+            (OverlayModal::None, Screen::NowPlaying, _, _) => s.hint_now_playing,
             _ => s.hint_modal,
         };
         fonts.draw_text(canvas, FontFace::InterRegular, 12, hints, 28, WIN_H - 26, col);
     }
+}
+
+fn wrap_two_lines(
+    fonts: &FontEngine<'_>,
+    face: FontFace,
+    size_px: u16,
+    text: &str,
+    max_width: u32,
+) -> (String, String) {
+    let sz = f32::from(size_px);
+    if fonts.measure_width(face, sz, text) <= max_width {
+        return (text.to_string(), String::new());
+    }
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    let mut on_second = false;
+    for word in text.split_whitespace() {
+        if !on_second {
+            let cand = if line1.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line1} {word}")
+            };
+            if !line1.is_empty() && fonts.measure_width(face, sz, &cand) > max_width {
+                on_second = true;
+                line2.push_str(word);
+            } else {
+                line1 = cand;
+            }
+        } else if line2.is_empty() {
+            line2.push_str(word);
+        } else {
+            line2.push(' ');
+            line2.push_str(word);
+        }
+    }
+    if !line2.is_empty() && fonts.measure_width(face, sz, &line2) > max_width {
+        line2 = truncate_to_width(fonts, face, size_px, &line2, max_width);
+    }
+    (line1, line2)
+}
+
+#[must_use]
+fn read_system_battery_bars() -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+            for ent in entries.flatten() {
+                let cap_path = ent.path().join("capacity");
+                if let Ok(raw) = std::fs::read_to_string(cap_path) {
+                    if let Ok(pct) = raw.trim().parse::<u8>() {
+                        return match pct {
+                            0..=15 => 1,
+                            16..=45 => 2,
+                            46..=75 => 3,
+                            _ => 4,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    4
 }
 
 fn draw_icon(
@@ -4867,25 +5371,6 @@ fn draw_progress_bar(
     if show_thumb {
         fill_rounded_rect_aa(canvas, x + fill_w - 5, y - 4, 10, 11, 5, th.accent);
     }
-}
-
-fn draw_cassette_reel(
-    canvas: &mut Canvas<Window>,
-    cx: i32,
-    cy: i32,
-    radius: i32,
-    angle: f64,
-    color: Color,
-    hub_col: Color,
-) {
-    canvas.set_draw_color(color);
-    for spoke in 0..6 {
-        let a = angle + f64::from(spoke) * (PI / 3.0);
-        let x2 = cx + (f64::from(radius) * a.cos()).round() as i32;
-        let y2 = cy + (f64::from(radius) * a.sin()).round() as i32;
-        let _ = canvas.draw_line((cx, cy), (x2, y2));
-    }
-    fill_rounded_rect_aa(canvas, cx - 10, cy - 10, 20, 20, 10, hub_col);
 }
 
 const fn lyric_pane_layout(mode: NowPlayingMode) -> (i32, i32, i32, i32, u16, i32, i32) {

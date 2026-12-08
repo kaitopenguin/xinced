@@ -4,9 +4,34 @@ use lofty::probe::Probe;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 use walkdir::{DirEntry, WalkDir};
 use xinced_proto::{LibraryCache, LibraryError, TrackMeta};
+
+#[derive(Default)]
+pub struct ScanProgress {
+    pub active: AtomicBool,
+    pub phase: AtomicU8, // 0 = idle, 1 = scanning files, 2 = indexing metadata
+    pub done: AtomicU32,
+    pub total: AtomicU32,
+    pub current_file: Mutex<String>,
+}
+
+impl ScanProgress {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_file(&self, name: &str) {
+        if let Ok(mut guard) = self.current_file.try_lock() {
+            guard.clear();
+            guard.push_str(name);
+        }
+    }
+}
 
 const CACHE_VERSION: u32 = 2;
 const AUDIO_EXTS: &[&str] = &[
@@ -285,26 +310,49 @@ fn is_hidden_entry(entry: &DirEntry) -> bool {
         .is_some_and(|s| s.starts_with('.'))
 }
 
-pub fn scan_all_music_dirs(existing: &[TrackMeta]) -> Result<Vec<TrackMeta>, LibraryError> {
+pub fn scan_all_music_dirs_with_progress(
+    existing: &[TrackMeta],
+    progress: &Arc<ScanProgress>,
+) -> Result<Vec<TrackMeta>, LibraryError> {
     let roots = discover_music_dirs();
-    scan_music_dirs(&roots, existing)
+    scan_music_dirs_with_progress(&roots, existing, Some(progress))
 }
 
-pub fn scan_music_dirs(
+fn short_scan_label(root: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(root) {
+        let s = rel.to_string_lossy();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| path.to_string_lossy().to_string(), str::to_string)
+}
+
+pub fn scan_music_dirs_with_progress(
     roots: &[PathBuf],
     existing: &[TrackMeta],
+    progress: Option<&Arc<ScanProgress>>,
 ) -> Result<Vec<TrackMeta>, LibraryError> {
     let mut prev_by_path: HashMap<&str, &TrackMeta> = HashMap::with_capacity(existing.len());
     for t in existing {
         prev_by_path.insert(t.path.as_str(), t);
     }
 
-    let mut seen_files: HashSet<PathBuf> = HashSet::new();
-    let mut tracks = Vec::new();
-    let mut any_root_existed = false;
-    let mut io_batch = 0_u32;
+    if let Some(p) = progress {
+        p.active.store(true, Ordering::Release);
+        p.phase.store(1, Ordering::Release);
+        p.done.store(0, Ordering::Release);
+        p.total.store(0, Ordering::Release);
+        p.set_file("");
+    }
 
-    for root in roots {
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut candidates: Vec<(usize, PathBuf, String)> = Vec::new();
+    let mut any_root_existed = false;
+
+    for (root_idx, root) in roots.iter().enumerate() {
         if !root.exists() {
             continue;
         }
@@ -337,17 +385,46 @@ pub fn scan_music_dirs(
                 continue;
             }
 
-            let path_str = path.to_string_lossy().to_string();
-            let prev = prev_by_path.get(path_str.as_str()).copied();
-
-            let meta = read_track_metadata(0, root, path, &ext_lower, prev);
-            tracks.push(meta);
-
-            // Yield microSD I/O bandwidth periodically so background scanning never starves audio decoding
-            io_batch = io_batch.wrapping_add(1);
-            if io_batch.is_multiple_of(12) {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+            if let Some(p) = progress {
+                let count = (candidates.len() + 1) as u32;
+                p.total.store(count, Ordering::Release);
+                if count <= 8 || count.is_multiple_of(12) {
+                    p.set_file(&short_scan_label(root, path));
+                }
             }
+            candidates.push((root_idx, path.to_path_buf(), ext_lower));
+        }
+    }
+
+    if let Some(p) = progress {
+        p.phase.store(2, Ordering::Release);
+        p.total.store(candidates.len() as u32, Ordering::Release);
+        p.done.store(0, Ordering::Release);
+    }
+
+    let mut tracks = Vec::with_capacity(candidates.len());
+    let mut io_batch = 0_u32;
+    for (idx, (root_idx, path, ext_lower)) in candidates.into_iter().enumerate() {
+        let Some(root) = roots.get(root_idx) else {
+            continue;
+        };
+        let path_str = path.to_string_lossy().to_string();
+        let prev = prev_by_path.get(path_str.as_str()).copied();
+
+        if let Some(p) = progress {
+            p.done.store((idx + 1) as u32, Ordering::Release);
+            if idx < 8 || idx.is_multiple_of(4) {
+                p.set_file(&short_scan_label(root, &path));
+            }
+        }
+
+        let meta = read_track_metadata(0, root, &path, &ext_lower, prev);
+        tracks.push(meta);
+
+        // Yield microSD I/O bandwidth periodically so background scanning never starves audio decoding
+        io_batch = io_batch.wrapping_add(1);
+        if io_batch.is_multiple_of(12) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
@@ -360,6 +437,14 @@ pub fn scan_music_dirs(
     tracks.sort_by(|a, b| a.path.cmp(&b.path));
     for (idx, tr) in tracks.iter_mut().enumerate() {
         tr.id = (idx as u32).saturating_add(1);
+    }
+
+    if let Some(p) = progress {
+        p.active.store(false, Ordering::Release);
+        p.phase.store(0, Ordering::Release);
+        p.done.store(tracks.len() as u32, Ordering::Release);
+        p.total.store(tracks.len() as u32, Ordering::Release);
+        p.set_file("");
     }
 
     Ok(tracks)
@@ -648,7 +733,8 @@ mod tests {
         let _ = fs::write(&track, b"");
         let _ = fs::write(&junk, b"junk");
 
-        let scanned = scan_music_dirs(std::slice::from_ref(&base), &[]).unwrap_or_default();
+        let scanned =
+            scan_music_dirs_with_progress(std::slice::from_ref(&base), &[], None).unwrap_or_default();
         assert_eq!(scanned.len(), 1);
         if let Some(first) = scanned.first() {
             assert_eq!(first.album, "Great Album");
