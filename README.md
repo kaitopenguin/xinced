@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/rust-2021-orange.svg" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/target-aarch64--linux--gnu-blue.svg" alt="ARM64 Linux" />
   <img src="https://img.shields.io/badge/device-TrimUI%20Brick%20Pro-blueviolet.svg" alt="TrimUI Brick Pro" />
-  <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License" />
+  <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-red.svg" alt="PolyForm Noncommercial 1.0.0" />
 </p>
 
 ---
@@ -108,4 +108,8 @@ cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28 --workspace
 
 ## License
 
-MIT License — Copyright (c) 2026 **Kaito - Lâm Hải Thắng**. See [LICENSE](LICENSE).
+**Xinced** is licensed under the **PolyForm Noncommercial License 1.0.0** — Copyright (c) 2026 **Lâm Hải Thắng**. See [LICENSE](LICENSE) for the full text.
+
+- **Personal & Non-Commercial Use:** Individual users are free to download, use, modify, and build Xinced from source for their own **TrimUI Brick Pro** or personal devices.
+- **No Commercial Redistribution:** Selling this software, bundling it with paid ads, or pre-installing it on commercial SD card packs or retail handheld consoles for profit is strictly prohibited without a written commercial license from the author (**Lâm Hải Thắng**).
+- **Third-Party Open-Source Libraries:** Open-source Rust dependencies and fonts are credited in [THIRD_PARTY_NOTICES.txt](dist/Xinced/THIRD_PARTY_NOTICES.txt).

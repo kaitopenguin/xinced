@@ -221,7 +221,7 @@ impl SettingsTab {
             Self::Appearance => 8,
             Self::Lyrics => 7,
             Self::PowerCool => 7,
-            Self::Controls => 6,
+            Self::Controls => 7,
         }
     }
 }
@@ -4311,6 +4311,12 @@ impl<'a> AppState<'a> {
                     "Daemon Telemetry / Stop",
                     telemetry_desc.as_str(),
                     "Stop Daemon".to_string(),
+                    None,
+                ),
+                (
+                    s.about_title,
+                    s.about_license,
+                    "1.0.0".to_string(),
                     None,
                 ),
             ],

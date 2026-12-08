@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Lâm Hải Thắng. Licensed under the PolyForm Noncommercial License 1.0.0.
+
 mod asset_worker;
 mod assets;
 #[cfg(windows)]

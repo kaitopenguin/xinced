@@ -332,6 +332,8 @@ pub struct Strings {
     pub hint_library: &'static str,
     pub hint_now_playing: &'static str,
     pub hint_modal: &'static str,
+    pub about_title: &'static str,
+    pub about_license: &'static str,
 }
 
 const EN_STRINGS: Strings = Strings {
@@ -364,6 +366,8 @@ const EN_STRINGS: Strings = Strings {
     hint_library: "[<-] Sidebar   [A/Z] Select   [L1/R1] Tab   [SELECT] Search   [F1] EQ   [START] Background",
     hint_now_playing: "[A/Z] Play/Pause   [Y/V] Switch View   [L/R] Seek   [X/C] Menu   [F1] EQ   [F2] Clean DAC",
     hint_modal: "[D-Pad] Navigate/Adjust   [A/Z] Confirm   [B/X] Close",
+    about_title: "Xinced v0.2 — © 2026 Lâm Hải Thắng",
+    about_license: "License: PolyForm Noncommercial 1.0.0 (Personal Use Only)",
 };
 
 const VI_STRINGS: Strings = Strings {
@@ -396,6 +400,8 @@ const VI_STRINGS: Strings = Strings {
     hint_library: "[<-] Thanh bên   [A] Chọn   [L1/R1] Thẻ   [SELECT] Tìm   [F1] EQ   [START] Chạy nền",
     hint_now_playing: "[A] Phát/Dừng   [Y] Đổi giao diện   [L/R] Tua   [X] Menu   [F1] EQ   [F2] Clean DAC",
     hint_modal: "[D-Pad] Chọn/Chỉnh   [A] Xác nhận   [B] Đóng",
+    about_title: "Xinced v0.2 — © 2026 Lâm Hải Thắng",
+    about_license: "Giấy phép: PolyForm Noncommercial 1.0.0 (Chỉ dùng cá nhân)",
 };
 
 #[must_use]

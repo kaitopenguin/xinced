@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Lâm Hải Thắng. Licensed under the PolyForm Noncommercial License 1.0.0.
+
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use thiserror::Error;

@@ -1,0 +1,19 @@
+Xinced Third-Party Open-Source Notices
+======================================
+
+Xinced incorporates the following open-source Rust crates, each governed by its respective license:
+
+- symphonia (0.5) — MPL-2.0
+- sdl2 (0.37) — MIT
+- cpal (0.15) — Apache-2.0
+- alsa (0.9) — Apache-2.0 / MIT
+- lofty (0.22) — MIT OR Apache-2.0
+- fontdue (0.9) — MIT OR Apache-2.0 OR Zlib
+- rubato (0.16) — MIT
+- image (0.25) — MIT OR Apache-2.0
+- crossbeam-channel (0.5) — MIT OR Apache-2.0
+- serde / serde_json / bincode / toml — MIT OR Apache-2.0
+- thiserror (2.0) — MIT OR Apache-2.0
+- walkdir (2.5) — Unlicense OR MIT
+- Inter & JetBrains Mono fonts — SIL Open Font License 1.1
+- DroidSansFallback (FallbackCJK.ttf) — Apache-2.0
