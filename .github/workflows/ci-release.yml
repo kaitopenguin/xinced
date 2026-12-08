@@ -177,12 +177,16 @@ jobs:
           apt-get $APT_OPTS update
           (
             cd /tmp/arm64-debs
-            apt-get $APT_OPTS download libsdl2-dev:arm64 libsdl2-2.0-0:arm64 libasound2-dev:arm64
-            apt-get $APT_OPTS download libasound2t64:arm64 || apt-get $APT_OPTS download libasound2:arm64
+            DEPS=$(apt-cache $APT_OPTS depends --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances libsdl2-dev:arm64 libasound2-dev:arm64 \
+              | awk '/Depends:/ {print $2}' | grep -v '^<' | grep -E 'sdl|asound' | sed 's/:.*//' | sort -u | awk '{print $0":arm64"}')
+            apt-get $APT_OPTS download libsdl2-dev:arm64 libasound2-dev:arm64 $DEPS
           )
           for f in /tmp/arm64-debs/*.deb; do
             dpkg-deb -x "$f" /tmp/arm64-sysroot
           done
+          if [ -d /tmp/arm64-sysroot/lib/aarch64-linux-gnu ]; then
+            cp -an /tmp/arm64-sysroot/lib/aarch64-linux-gnu/. /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/
+          fi
           for l in /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/*.so*; do
             if [ -L "$l" ]; then
               t=$(readlink "$l")
@@ -191,6 +195,13 @@ jobs:
               esac
             fi
           done
+          if [ ! -e /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/libSDL2.so ]; then
+            sdl_so=$(find /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu -maxdepth 1 -name 'libSDL2-2.0.so*' -type f | head -n1)
+            [ -n "$sdl_so" ] && ln -sf "$(basename "$sdl_so")" /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/libSDL2.so
+          fi
+          ls -la /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/libSDL2* /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/libasound*
+          test -e /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/libSDL2.so
+          test -e /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/libasound.so
           sed -i 's|^prefix=/usr$|prefix=/tmp/arm64-sysroot/usr|' /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig/*.pc
 
       - name: Generate vector icons & font assets
