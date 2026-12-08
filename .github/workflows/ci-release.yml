@@ -145,10 +145,15 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
 
-      - name: Install Zig & cargo-zigbuild
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-zigbuild,zig
+          tool: cargo-zigbuild
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -159,8 +164,11 @@ jobs:
         run: |
           sudo dpkg --add-architecture arm64
           CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
             sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          if [ -f /etc/apt/sources.list ]; then
+            sudo sed -i -E 's|^deb (https?://)|deb [arch=amd64] \1|g' /etc/apt/sources.list
           fi
           sudo tee /etc/apt/sources.list.d/arm64-ports.list >/dev/null <<EOF
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME} main universe restricted
