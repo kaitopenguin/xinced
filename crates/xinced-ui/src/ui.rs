@@ -280,6 +280,8 @@ pub struct AppState<'a> {
     last_smooth_pos_ms: u64,
     smooth_clock_pos_ms: f64,
     last_smooth_track_id: Option<u32>,
+    optimistic_position_ms: Option<u64>,
+    last_seek_instant: Option<Instant>,
     pub input_layout: InputLayoutMode,
     pub input_diag: String,
     pub lyrics: ParsedLyrics,
@@ -346,6 +348,8 @@ impl<'a> AppState<'a> {
             last_smooth_pos_ms: 0,
             smooth_clock_pos_ms: 0.0,
             last_smooth_track_id: None,
+            optimistic_position_ms: None,
+            last_seek_instant: None,
             input_layout: InputLayoutMode::TrimUiBrickPro,
             input_diag: String::from("Press any button to inspect raw code"),
             lyrics: ParsedLyrics::default(),
@@ -393,14 +397,71 @@ impl<'a> AppState<'a> {
         self.ui_cfg.save();
     }
 
-    pub fn sync_daemon_state(&mut self, st: DaemonState) {
+    pub fn jump_to_time(&mut self, position_ms: u64) {
+        let clamped = if self.daemon.duration_ms > 0 {
+            position_ms.min(self.daemon.duration_ms)
+        } else {
+            position_ms
+        };
+        self.last_smooth_pos_ms = clamped;
+        self.smooth_clock_pos_ms = clamped as f64;
+        let adj = (clamped as i64 + self.lyrics_offset_ms).max(0) as u64;
+        let active = self.lyrics.active_line_index(adj);
+        self.active_lyric_line_id = active;
+        self.past_lyric_line_id = None;
+
+        let (_, _, _, _, _, subline_h, para_gap) = lyric_pane_layout(self.np_mode);
+        let mut y_acc = 0.0_f32;
+        if let Some(act_idx) = active {
+            for (idx, wrapped) in self.wrapped_lyrics.iter().enumerate() {
+                if idx == act_idx {
+                    break;
+                }
+                let lines_cnt = wrapped.len().max(1) as f32;
+                y_acc += lines_cnt * subline_h as f32 + para_gap as f32;
+            }
+            self.glyph_prewarm_cursor = act_idx.saturating_sub(1);
+        } else {
+            self.glyph_prewarm_cursor = 0;
+        }
+        self.lyric_scroll.target = y_acc;
+        self.lyric_scroll.value = y_acc;
+    }
+
+    pub fn sync_daemon_state(&mut self, mut st: DaemonState) {
         let track_changed = st.current_track_id != self.last_smooth_track_id;
+        if track_changed {
+            self.optimistic_position_ms = None;
+            self.last_seek_instant = None;
+        }
+
+        if let (Some(opt_ms), Some(seek_at)) = (self.optimistic_position_ms, self.last_seek_instant) {
+            let within_window = seek_at.elapsed() < std::time::Duration::from_millis(120);
+            let stale_snapshot = st.position_ms.abs_diff(opt_ms) > 350;
+            if within_window && stale_snapshot {
+                let keep_ms = self.smooth_pos_ms();
+                st.position_ms = keep_ms;
+                self.daemon = st;
+                self.last_pos_sync_at = Instant::now();
+                return;
+            }
+            self.optimistic_position_ms = None;
+            self.last_seek_instant = None;
+        }
+
         let cur_u64 = self.smooth_clock_pos_ms.round().max(0.0) as u64;
         let jumped = st.position_ms.abs_diff(cur_u64) > 350;
         if track_changed || !st.is_playing || jumped {
             self.last_smooth_track_id = st.current_track_id;
             self.last_smooth_pos_ms = st.position_ms;
             self.smooth_clock_pos_ms = st.position_ms as f64;
+            if jumped && !track_changed {
+                let pos = st.position_ms;
+                self.daemon = st;
+                self.jump_to_time(pos);
+                self.last_pos_sync_at = Instant::now();
+                return;
+            }
         } else {
             // Smooth PLL phase-lock: eliminates 80ms IPC / 42ms ALSA buffer jitter
             let err = st.position_ms as f64 - self.smooth_clock_pos_ms;
@@ -415,7 +476,7 @@ impl<'a> AppState<'a> {
     #[must_use]
     pub fn smooth_pos_ms(&self) -> u64 {
         if !self.daemon.is_playing {
-            return self.daemon.position_ms;
+            return self.optimistic_position_ms.unwrap_or(self.daemon.position_ms);
         }
         let dur = self.daemon.duration_ms;
         let pos = self.smooth_clock_pos_ms.round().max(0.0) as u64;
@@ -936,11 +997,7 @@ impl<'a> AppState<'a> {
                     {
                         let frac = ((mx - art_x) as f64 / 340.0).clamp(0.0, 1.0);
                         let target_ms = (frac * self.daemon.duration_ms as f64).round() as u64;
-                        if let Ok(DaemonResponse::State(st)) =
-                            ipc.request(&ClientRequest::SeekMs(target_ms))
-                        {
-                            self.sync_daemon_state(st);
-                        }
+                        self.perform_seek_abs(target_ms, ipc);
                         return;
                     }
                     // Transport controls
@@ -1153,6 +1210,34 @@ impl<'a> AppState<'a> {
         }
     }
 
+    fn perform_seek_abs(&mut self, raw_ms: u64, ipc: &mut IpcClient) {
+        let clamped = if self.daemon.duration_ms > 250 {
+            raw_ms.min(self.daemon.duration_ms.saturating_sub(250))
+        } else {
+            0
+        };
+        self.seeking_active = true;
+        self.seek_hide_at = Instant::now();
+        self.optimistic_position_ms = Some(clamped);
+        self.last_seek_instant = Some(Instant::now());
+        self.daemon.position_ms = clamped;
+        self.jump_to_time(clamped);
+        if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SeekMs(clamped)) {
+            self.sync_daemon_state(st);
+        }
+    }
+
+    fn perform_seek_relative(&mut self, delta_ms: i64, ipc: &mut IpcClient) {
+        let base = self.optimistic_position_ms.unwrap_or_else(|| self.smooth_pos_ms());
+        let max_seek = if self.daemon.duration_ms > 250 {
+            self.daemon.duration_ms.saturating_sub(250)
+        } else {
+            0
+        } as i64;
+        let next_ms = (base as i64 + delta_ms).clamp(0, max_seek) as u64;
+        self.perform_seek_abs(next_ms, ipc);
+    }
+
     fn handle_now_playing_action(&mut self, act: ActionEvent, ipc: &mut IpcClient) {
         match act {
             ActionEvent::A => {
@@ -1173,22 +1258,10 @@ impl<'a> AppState<'a> {
                 self.mode_fade = 0.0;
             }
             ActionEvent::Left => {
-                self.seeking_active = true;
-                self.seek_hide_at = Instant::now();
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SeekRelativeMs(-5000))
-                {
-                    self.sync_daemon_state(st);
-                }
+                self.perform_seek_relative(-5000, ipc);
             }
             ActionEvent::Right => {
-                self.seeking_active = true;
-                self.seek_hide_at = Instant::now();
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SeekRelativeMs(5000))
-                {
-                    self.sync_daemon_state(st);
-                }
+                self.perform_seek_relative(5000, ipc);
             }
             ActionEvent::L1 => {
                 if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::Prev) {
@@ -1201,22 +1274,10 @@ impl<'a> AppState<'a> {
                 }
             }
             ActionEvent::L2 => {
-                self.seeking_active = true;
-                self.seek_hide_at = Instant::now();
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SeekRelativeMs(-15000))
-                {
-                    self.sync_daemon_state(st);
-                }
+                self.perform_seek_relative(-15000, ipc);
             }
             ActionEvent::R2 => {
-                self.seeking_active = true;
-                self.seek_hide_at = Instant::now();
-                if let Ok(DaemonResponse::State(st)) =
-                    ipc.request(&ClientRequest::SeekRelativeMs(15000))
-                {
-                    self.sync_daemon_state(st);
-                }
+                self.perform_seek_relative(15000, ipc);
             }
             ActionEvent::Up => {
                 let v = (self.daemon.volume + 0.05).min(1.0);

@@ -63,6 +63,7 @@ pub struct AudioPacket {
     pub track_id: u32,
     pub pos_ms: u64,
     pub is_dop: bool,
+    pub packet_gen: u64,
 }
 
 impl Default for AudioPacket {
@@ -73,6 +74,7 @@ impl Default for AudioPacket {
             track_id: 0,
             pos_ms: 0,
             is_dop: false,
+            packet_gen: 0,
         }
     }
 }
@@ -83,7 +85,7 @@ pub enum DecoderCmd {
         seek_ms: u64,
         use_dop: bool,
     },
-    SeekMs(u64),
+    SeekNotice,
     Stop,
     SetNextTrack(Option<TrackMeta>),
     SetOutputConfig {
@@ -100,6 +102,8 @@ pub enum DecoderCmd {
 pub struct SharedAudioAtomics {
     pub is_playing: AtomicBool,
     pub flush_ring: AtomicBool,
+    pub seek_generation: Arc<AtomicU64>,
+    pub target_seek_ms: AtomicU64,
     pub bit_perfect: AtomicBool,
     pub hw_mixer_active: AtomicBool,
     pub soft_ramp_trigger: AtomicBool,
@@ -137,6 +141,8 @@ impl SharedAudioAtomics {
         Self {
             is_playing: AtomicBool::new(false),
             flush_ring: AtomicBool::new(false),
+            seek_generation: Arc::new(AtomicU64::new(0)),
+            target_seek_ms: AtomicU64::new(0),
             bit_perfect: AtomicBool::new(true),
             hw_mixer_active: AtomicBool::new(false),
             soft_ramp_trigger: AtomicBool::new(true),
@@ -519,6 +525,10 @@ impl AudioEngine {
         self.atomics.track_ended_signal.store(false, Ordering::Release);
         self.atomics.decoder_error_flag.store(false, Ordering::Release);
         self.atomics.soft_ramp_trigger.store(true, Ordering::Release);
+        self.atomics
+            .target_seek_ms
+            .store(seek_ms, Ordering::SeqCst);
+        self.atomics.seek_generation.fetch_add(1, Ordering::SeqCst);
         self.atomics.flush_ring.store(true, Ordering::Release);
         self.atomics.is_playing.store(true, Ordering::Release);
 
@@ -560,11 +570,16 @@ impl AudioEngine {
     }
 
     pub fn seek_ms(&mut self, target_ms: u64) {
-        let clamped = target_ms.min(self.state.duration_ms);
+        let clamped = if self.state.duration_ms > 250 {
+            target_ms.min(self.state.duration_ms.saturating_sub(250))
+        } else {
+            0
+        };
         self.state.position_ms = clamped;
         self.atomics.position_ms.store(clamped, Ordering::Release);
-        self.atomics.flush_ring.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(DecoderCmd::SeekMs(clamped));
+        self.atomics.target_seek_ms.store(clamped, Ordering::SeqCst);
+        self.atomics.seek_generation.fetch_add(1, Ordering::SeqCst);
+        let _ = self.cmd_tx.try_send(DecoderCmd::SeekNotice);
     }
 
     pub fn set_volume(&mut self, vol: f32) {
@@ -1521,6 +1536,7 @@ struct AudioRenderCore {
     fft_pos: usize,
     sample_rate: u32,
     channels: usize,
+    local_seek_gen: u64,
     atomics: Arc<SharedAudioAtomics>,
     pkt_rx: Receiver<AudioPacket>,
 }
@@ -1534,6 +1550,7 @@ impl AudioRenderCore {
     ) -> Self {
         let safe_ramp_step = 1.0 / (f64::from(sample_rate.max(8000)) * 0.250).max(1.0);
         let fade_out_step = 1.0 / (f64::from(sample_rate.max(8000)) * 0.015).max(1.0);
+        let local_seek_gen = atomics.seek_generation.load(Ordering::Acquire);
         Self {
             eq: ParametricEq10::new(),
             autoeq_preamp_db: 0.0,
@@ -1552,6 +1569,7 @@ impl AudioRenderCore {
             fft_pos: 0,
             sample_rate,
             channels,
+            local_seek_gen,
             atomics,
             pkt_rx,
         }
@@ -1567,6 +1585,21 @@ impl AudioRenderCore {
         let mut sum_sq_r = 0.0_f64;
         let mut peak_l = 0.0_f64;
         let mut peak_r = 0.0_f64;
+
+        let cur_gen = self.atomics.seek_generation.load(Ordering::Acquire);
+        if self.local_seek_gen != cur_gen {
+            self.cur_pkt = AudioPacket::default();
+            self.cur_idx = 0;
+            self.pkt_frames_consumed = 0;
+            self.env_gain = 0.0;
+            self.eq.reset_state();
+            self.crossfeed.reset_state();
+            while self.pkt_rx.try_recv().is_ok() {}
+            self.local_seek_gen = cur_gen;
+            let silence = convert(0.0, &mut self.dither);
+            data.fill(silence);
+            return;
+        }
 
         if self.atomics.flush_ring.swap(false, Ordering::AcqRel) {
             self.cur_pkt = AudioPacket::default();
@@ -1654,24 +1687,33 @@ impl AudioRenderCore {
                 (gl, gr, false)
             } else {
                 if self.cur_idx >= self.cur_pkt.len as usize {
-                    match self.pkt_rx.try_recv() {
-                        Ok(pkt) => {
-                            self.cur_pkt = pkt;
-                            self.cur_idx = 0;
-                            self.pkt_frames_consumed = 0;
-                            self.atomics.position_ms.store(pkt.pos_ms, Ordering::Release);
-                            self.atomics
-                                .current_track_id
-                                .store(pkt.track_id, Ordering::Release);
-                        }
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                            let silence = convert(0.0, &mut self.dither);
-                            let start = frames_written * ch_count;
-                            if let Some(rest) = data.get_mut(start..) {
-                                rest.fill(silence);
+                    let mut got_valid = false;
+                    loop {
+                        match self.pkt_rx.try_recv() {
+                            Ok(pkt) => {
+                                if pkt.packet_gen < self.local_seek_gen {
+                                    continue;
+                                }
+                                self.cur_pkt = pkt;
+                                self.cur_idx = 0;
+                                self.pkt_frames_consumed = 0;
+                                self.atomics.position_ms.store(pkt.pos_ms, Ordering::Release);
+                                self.atomics
+                                    .current_track_id
+                                    .store(pkt.track_id, Ordering::Release);
+                                got_valid = true;
+                                break;
                             }
-                            break;
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                         }
+                    }
+                    if !got_valid {
+                        let silence = convert(0.0, &mut self.dither);
+                        let start = frames_written * ch_count;
+                        if let Some(rest) = data.get_mut(start..) {
+                            rest.fill(silence);
+                        }
+                        break;
                     }
                 }
                 let l = self.cur_pkt.samples.get(self.cur_idx).copied().unwrap_or(0.0);
@@ -1818,14 +1860,28 @@ enum OpenDecoder {
         track_id: u32,
         symphonia_track_id: u32,
         src_rate: u32,
+        duration_ms: u64,
+        time_base: Option<symphonia::core::units::TimeBase>,
         samples_decoded: u64,
         resampler: Option<SmartResampler64>,
+        sync_after_seek: bool,
     },
     Dsd {
         reader: DsdReader,
         track_id: u32,
         use_dop: bool,
     },
+}
+
+fn calc_time_ms(tb: Option<symphonia::core::units::TimeBase>, ts: u64, fallback_rate: u32) -> u64 {
+    if let Some(base) = tb {
+        let t = base.calc_time(ts);
+        t.seconds
+            .saturating_mul(1000)
+            .saturating_add((t.frac * 1000.0).round() as u64)
+    } else {
+        (ts.saturating_mul(1000)) / u64::from(fallback_rate.max(1))
+    }
 }
 
 fn open_track_decoder(
@@ -1870,24 +1926,41 @@ fn open_track_decoder(
         .ok_or_else(|| AudioError::UnsupportedFormat("no audio track found".to_string()))?;
     let symphonia_track_id = sym_track.id;
     let src_rate = sym_track.codec_params.sample_rate.unwrap_or(44_100);
+    let time_base = sym_track.codec_params.time_base;
+    let derived_dur_ms = sym_track
+        .codec_params
+        .n_frames
+        .map_or(track.duration_ms, |nf| calc_time_ms(time_base, nf, src_rate));
+    let duration_ms = track.duration_ms.max(derived_dur_ms);
 
     let decoder = symphonia::default::get_codecs()
         .make(&sym_track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Decode(e.to_string()))?;
 
-    if seek_ms > 0 {
-        let secs = seek_ms / 1000;
-        let frac = (seek_ms % 1000) as f64 / 1000.0;
-        let _ = format.seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time: Time::new(secs, frac),
-                track_id: Some(symphonia_track_id),
-            },
-        );
+    let clamped_seek = if duration_ms > 250 {
+        seek_ms.min(duration_ms.saturating_sub(250))
+    } else {
+        0
+    };
+    let mut sync_after_seek = false;
+    if clamped_seek > 0 {
+        let secs = clamped_seek / 1000;
+        let frac = (clamped_seek % 1000) as f64 / 1000.0;
+        if format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(secs, frac),
+                    track_id: Some(symphonia_track_id),
+                },
+            )
+            .is_ok()
+        {
+            sync_after_seek = true;
+        }
     }
 
-    let samples_decoded = (seek_ms * u64::from(src_rate)) / 1000;
+    let samples_decoded = (clamped_seek * u64::from(src_rate)) / 1000;
     let resampler = if src_rate != device_sr {
         SmartResampler64::new(src_rate, device_sr)
     } else {
@@ -1900,8 +1973,11 @@ fn open_track_decoder(
         track_id: track.id,
         symphonia_track_id,
         src_rate,
+        duration_ms,
+        time_base,
         samples_decoded,
         resampler,
+        sync_after_seek,
     })
 }
 
@@ -1931,34 +2007,70 @@ enum LoopAction {
     Shutdown,
 }
 
-fn seek_active_decoder(dec: &mut OpenDecoder, ms: u64) {
+fn seek_active_decoder(dec: &mut OpenDecoder, raw_ms: u64, atomics: &SharedAudioAtomics) {
     match dec {
         OpenDecoder::Pcm {
             format,
             decoder,
             symphonia_track_id,
             src_rate,
+            duration_ms,
+            time_base,
             samples_decoded,
             resampler,
+            sync_after_seek,
             ..
         } => {
-            let secs = ms / 1000;
-            let frac = (ms % 1000) as f64 / 1000.0;
-            let _ = format.seek(
+            let clamped_ms = if *duration_ms > 250 {
+                raw_ms.min(duration_ms.saturating_sub(250))
+            } else {
+                0
+            };
+            let secs = clamped_ms / 1000;
+            let frac = (clamped_ms % 1000) as f64 / 1000.0;
+            match format.seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
                     time: Time::new(secs, frac),
                     track_id: Some(*symphonia_track_id),
                 },
-            );
-            decoder.reset();
-            *samples_decoded = (ms * u64::from(*src_rate)) / 1000;
-            if let Some(r) = resampler.as_mut() {
-                r.reset();
+            ) {
+                Ok(seeked) => {
+                    decoder.reset();
+                    if let Some(r) = resampler.as_mut() {
+                        r.reset();
+                    }
+                    let actual_ms = calc_time_ms(*time_base, seeked.actual_ts, *src_rate);
+                    *samples_decoded = (actual_ms * u64::from(*src_rate)) / 1000;
+                    *sync_after_seek = true;
+                    atomics.position_ms.store(actual_ms, Ordering::Release);
+                }
+                Err(e) => {
+                    eprintln!("[xincedd] seek error at {clamped_ms}ms: {e}; recovering cleanly");
+                    let recovered_zero = format
+                        .seek(
+                            SeekMode::Coarse,
+                            SeekTo::Time {
+                                time: Time::new(0, 0.0),
+                                track_id: Some(*symphonia_track_id),
+                            },
+                        )
+                        .is_ok();
+                    decoder.reset();
+                    if let Some(r) = resampler.as_mut() {
+                        r.reset();
+                    }
+                    if recovered_zero {
+                        *samples_decoded = 0;
+                        atomics.position_ms.store(0, Ordering::Release);
+                    }
+                    *sync_after_seek = true;
+                }
             }
         }
         OpenDecoder::Dsd { reader, .. } => {
-            reader.seek_ms(ms);
+            reader.seek_ms(raw_ms);
+            atomics.position_ms.store(raw_ms, Ordering::Release);
         }
     }
 }
@@ -1973,6 +2085,7 @@ fn process_cmd(
     supports_dop: &mut bool,
     loop_a_ms: &mut Option<u64>,
     loop_b_ms: &mut Option<u64>,
+    dec_seek_gen: &mut u64,
 ) -> LoopAction {
     match cmd {
         DecoderCmd::PlayTrack {
@@ -1980,6 +2093,7 @@ fn process_cmd(
             seek_ms,
             use_dop,
         } => {
+            *dec_seek_gen = atomics.seek_generation.load(Ordering::Acquire);
             if let Ok(dec) = open_track_decoder(&track, seek_ms, *device_sr, use_dop) {
                 *active = Some(dec);
             } else {
@@ -1989,12 +2103,7 @@ fn process_cmd(
             }
             LoopAction::ResetStaging
         }
-        DecoderCmd::SeekMs(ms) => {
-            if let Some(dec) = active.as_mut() {
-                seek_active_decoder(dec, ms);
-            }
-            LoopAction::ResetStaging
-        }
+        DecoderCmd::SeekNotice => LoopAction::Continue,
         DecoderCmd::Stop => {
             *active = None;
             LoopAction::ResetStaging
@@ -2044,6 +2153,7 @@ fn decoder_loop(
     let mut sample_buf_cache: Option<(SampleBuffer<f64>, SignalSpec, usize)> = None;
     let mut loop_a_ms: Option<u64> = None;
     let mut loop_b_ms: Option<u64> = None;
+    let mut dec_seek_gen = atomics.seek_generation.load(Ordering::Acquire);
 
     loop {
         loop {
@@ -2054,9 +2164,10 @@ fn decoder_loop(
                     Err(TryRecvError::Disconnected) => return,
                 }
             } else {
-                match cmd_rx.recv() {
+                match cmd_rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(c) => c,
-                    Err(_) => return,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
                 }
             };
 
@@ -2069,11 +2180,24 @@ fn decoder_loop(
                 &mut supports_dop,
                 &mut loop_a_ms,
                 &mut loop_b_ms,
+                &mut dec_seek_gen,
             ) {
                 LoopAction::Continue => {}
                 LoopAction::ResetStaging => staging.clear(),
                 LoopAction::Shutdown => return,
             }
+        }
+
+        // Last-Write-Wins Seek Coalescing
+        let latest_gen = atomics.seek_generation.load(Ordering::Acquire);
+        if latest_gen != dec_seek_gen {
+            dec_seek_gen = latest_gen;
+            staging.clear();
+            let target_ms = atomics.target_seek_ms.load(Ordering::Acquire);
+            if let Some(dec) = active.as_mut() {
+                seek_active_decoder(dec, target_ms, atomics);
+            }
+            continue;
         }
 
         if !atomics.is_playing.load(Ordering::Acquire) {
@@ -2107,51 +2231,65 @@ fn decoder_loop(
                 track_id,
                 symphonia_track_id,
                 src_rate,
+                time_base,
                 samples_decoded,
                 resampler,
+                sync_after_seek,
+                ..
             } => match format.next_packet() {
                 Ok(packet) => {
                     if packet.track_id() != *symphonia_track_id {
                         continue;
                     }
-                    if let Ok(decoded) = decoder.decode(&packet) {
-                        let ch = decoded.spec().channels.count().max(1);
-                        let frames = copy_decoded_to_f64_buf(decoded, &mut sample_buf_cache);
-                        let Some((ref sb, _, _)) = sample_buf_cache else {
-                            continue;
-                        };
-                        let raw = sb.samples();
-                        let block_start_ms =
-                            (*samples_decoded * 1000) / u64::from((*src_rate).max(1));
-                        *samples_decoded = samples_decoded.saturating_add(frames as u64);
+                    if *sync_after_seek {
+                        let actual_ms = calc_time_ms(*time_base, packet.ts(), *src_rate);
+                        *samples_decoded = (actual_ms * u64::from(*src_rate)) / 1000;
+                        *sync_after_seek = false;
+                    }
+                    match decoder.decode(&packet) {
+                        Ok(decoded) => {
+                            let ch = decoded.spec().channels.count().max(1);
+                            let frames = copy_decoded_to_f64_buf(decoded, &mut sample_buf_cache);
+                            let Some((ref sb, _, _)) = sample_buf_cache else {
+                                continue;
+                            };
+                            let raw = sb.samples();
+                            let block_start_ms =
+                                (*samples_decoded * 1000) / u64::from((*src_rate).max(1));
+                            *samples_decoded = samples_decoded.saturating_add(frames as u64);
 
-                        if let Some(r) = resampler.as_mut() {
-                            for f in 0..frames {
-                                let base = f * ch;
-                                let l = raw.get(base).copied().unwrap_or(0.0);
-                                let r_s = if ch > 1 {
-                                    raw.get(base + 1).copied().unwrap_or(l)
-                                } else {
-                                    l
-                                };
-                                r.push_and_resample(l, r_s, &mut staging);
+                            if let Some(r) = resampler.as_mut() {
+                                for f in 0..frames {
+                                    let base = f * ch;
+                                    let l = raw.get(base).copied().unwrap_or(0.0);
+                                    let r_s = if ch > 1 {
+                                        raw.get(base + 1).copied().unwrap_or(l)
+                                    } else {
+                                        l
+                                    };
+                                    r.push_and_resample(l, r_s, &mut staging);
+                                }
+                            } else {
+                                for f in 0..frames {
+                                    let base = f * ch;
+                                    let l = raw.get(base).copied().unwrap_or(0.0);
+                                    let r_s = if ch > 1 {
+                                        raw.get(base + 1).copied().unwrap_or(l)
+                                    } else {
+                                        l
+                                    };
+                                    staging.push(l);
+                                    staging.push(r_s);
+                                }
                             }
-                        } else {
-                            for f in 0..frames {
-                                let base = f * ch;
-                                let l = raw.get(base).copied().unwrap_or(0.0);
-                                let r_s = if ch > 1 {
-                                    raw.get(base + 1).copied().unwrap_or(l)
-                                } else {
-                                    l
-                                };
-                                staging.push(l);
-                                staging.push(r_s);
-                            }
+                            (*track_id, block_start_ms, false, false)
                         }
-                        (*track_id, block_start_ms, false, false)
-                    } else {
-                        continue;
+                        Err(SymphoniaError::ResetRequired) => {
+                            decoder.reset();
+                            continue;
+                        }
+                        Err(SymphoniaError::DecodeError(_)) => continue,
+                        Err(_) => continue,
                     }
                 }
                 Err(SymphoniaError::IoError(ref e))
@@ -2171,8 +2309,9 @@ fn decoder_loop(
         if let (Some(a), Some(b)) = (loop_a_ms, loop_b_ms) {
             if b > a && base_pos_ms >= b {
                 staging.clear();
-                seek_active_decoder(dec, a);
-                atomics.flush_ring.store(true, Ordering::Release);
+                atomics.target_seek_ms.store(a, Ordering::SeqCst);
+                dec_seek_gen = atomics.seek_generation.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                seek_active_decoder(dec, a, atomics);
                 continue;
             }
         }
@@ -2186,12 +2325,13 @@ fn decoder_loop(
                     track_id,
                     pos_ms: base_pos_ms,
                     is_dop,
+                    packet_gen: dec_seek_gen,
                 };
                 if let (Some(dst), Some(src)) = (pkt.samples.get_mut(..n), staging.get(..n)) {
                     dst.copy_from_slice(src);
                 }
                 staging.clear();
-                let _ = pkt_tx.send_timeout(pkt, Duration::from_millis(100));
+                let _ = pkt_tx.send_timeout(pkt, Duration::from_millis(20));
             }
             atomics.track_ended_signal.store(true, Ordering::Release);
             if let Some(nxt) = next_queued.take() {
@@ -2207,6 +2347,10 @@ fn decoder_loop(
         let mut emitted_idx: u64 = 0;
 
         'emit: while staging.len() >= PACKET_SAMPLES {
+            if atomics.seek_generation.load(Ordering::Acquire) != dec_seek_gen {
+                staging.clear();
+                break 'emit;
+            }
             let offset_frames = emitted_idx.saturating_mul(pkt_frames);
             let pos_ms =
                 base_pos_ms.saturating_add((offset_frames * 1000) / u64::from(device_sr.max(1)));
@@ -2218,6 +2362,7 @@ fn decoder_loop(
                 track_id,
                 pos_ms,
                 is_dop,
+                packet_gen: dec_seek_gen,
             };
             if let Some(src_slice) = staging.get(..PACKET_SAMPLES) {
                 pkt.samples.copy_from_slice(src_slice);
@@ -2225,13 +2370,17 @@ fn decoder_loop(
 
             let mut to_send = pkt;
             loop {
-                match pkt_tx.send_timeout(to_send, Duration::from_millis(20)) {
+                match pkt_tx.send_timeout(to_send, Duration::from_millis(10)) {
                     Ok(()) => {
                         staging.drain(..PACKET_SAMPLES);
                         break;
                     }
                     Err(crossbeam_channel::SendTimeoutError::Timeout(p)) => {
                         to_send = p;
+                        if atomics.seek_generation.load(Ordering::Acquire) != dec_seek_gen {
+                            staging.clear();
+                            break 'emit;
+                        }
                         if let Ok(cmd) = cmd_rx.try_recv() {
                             match process_cmd(
                                 cmd,
@@ -2242,6 +2391,7 @@ fn decoder_loop(
                                 &mut supports_dop,
                                 &mut loop_a_ms,
                                 &mut loop_b_ms,
+                                &mut dec_seek_gen,
                             ) {
                                 LoopAction::Continue => {}
                                 LoopAction::ResetStaging => {
@@ -2252,7 +2402,7 @@ fn decoder_loop(
                             }
                         }
                         if !atomics.is_playing.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_millis(12));
+                            thread::sleep(Duration::from_millis(10));
                         }
                     }
                     Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
