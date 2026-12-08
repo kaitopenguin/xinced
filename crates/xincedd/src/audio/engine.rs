@@ -105,6 +105,7 @@ pub struct SharedAudioAtomics {
     pub vu_peak_l: AtomicBool,
     pub vu_peak_r: AtomicBool,
     pub dr_db_bits: AtomicU32,
+    pub peak_dbfs_bits: AtomicU32,
 }
 
 impl SharedAudioAtomics {
@@ -147,6 +148,7 @@ impl SharedAudioAtomics {
             vu_peak_l: AtomicBool::new(false),
             vu_peak_r: AtomicBool::new(false),
             dr_db_bits: AtomicU32::new(0.0_f32.to_bits()),
+            peak_dbfs_bits: AtomicU32::new((-60.0_f32).to_bits()),
         }
     }
 }
@@ -951,7 +953,7 @@ impl AudioEngine {
     }
 
     pub fn set_preamp(&mut self, db: f32) {
-        let p = db.clamp(-6.0, 6.0);
+        let p = db.clamp(-6.0, 12.0);
         self.state.preamp_db = p;
         self.atomics
             .preamp_bits
@@ -1008,6 +1010,7 @@ impl AudioEngine {
         self.state.vu_peak_l = self.atomics.vu_peak_l.load(Ordering::Acquire);
         self.state.vu_peak_r = self.atomics.vu_peak_r.load(Ordering::Acquire);
         self.state.dynamic_range_db = f32::from_bits(self.atomics.dr_db_bits.load(Ordering::Acquire));
+        self.state.peak_output_dbfs = f32::from_bits(self.atomics.peak_dbfs_bits.load(Ordering::Acquire));
         if self.state.is_playing {
             let mut raw_ring = [0.0_f32; 128];
             for (i, src) in self.atomics.spectrum_bands.iter().enumerate() {
@@ -1310,6 +1313,8 @@ where
                     cur_idx = 0;
                     pkt_frames_consumed = 0;
                     env_gain = 0.0;
+                    eq.reset_state();
+                    crossfeed.reset_state();
                     while pkt_rx.try_recv().is_ok() {}
                 }
                 if atomics.soft_ramp_trigger.swap(false, Ordering::AcqRel) {
@@ -1364,7 +1369,7 @@ where
 
                 let sw_vol = if bp && hw_mixer { 1.0 } else { vol };
                 let dsp_gain_db = if bp {
-                    gain_mode_db
+                    preamp.max(0.0) + gain_mode_db
                 } else {
                     preamp + rg + gain_mode_db + if autoeq_active { autoeq_preamp_db } else { 0.0 }
                 };
@@ -1420,10 +1425,17 @@ where
                         (sl, sr)
                     } else if bp && lab_sig == AudioLabSignal::Off {
                         let total_gain = base_gain * env_gain;
-                        (
-                            (sl * total_gain).clamp(-1.0, 1.0),
-                            (sr * total_gain).clamp(-1.0, 1.0),
-                        )
+                        if total_gain > 1.0 {
+                            (
+                                limit_0dbfs_f64(sl * total_gain),
+                                limit_0dbfs_f64(sr * total_gain),
+                            )
+                        } else {
+                            (
+                                (sl * total_gain).clamp(-1.0, 1.0),
+                                (sr * total_gain).clamp(-1.0, 1.0),
+                            )
+                        }
                     } else {
                         let (cfl, cfr) = crossfeed.process_stereo(sl, sr);
                         let (el, er) = eq.process_stereo(cfl, cfr);
@@ -1488,6 +1500,9 @@ where
                     atomics.vu_peak_l.store(peak_l >= 0.98, Ordering::Relaxed);
                     atomics.vu_peak_r.store(peak_r >= 0.98, Ordering::Relaxed);
                     atomics.dr_db_bits.store(dr.to_bits(), Ordering::Relaxed);
+                    atomics
+                        .peak_dbfs_bits
+                        .store((peak_db as f32).to_bits(), Ordering::Relaxed);
 
                     for (i, dst) in atomics.spectrum_bands.iter().enumerate() {
                         let s = fft_ring.get((fft_pos + i) & 63).copied().unwrap_or(0.0);
@@ -1655,6 +1670,7 @@ fn seek_active_decoder(dec: &mut OpenDecoder, ms: u64) {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
 fn process_cmd(
     cmd: DecoderCmd,
     active: &mut Option<OpenDecoder>,
@@ -1720,6 +1736,7 @@ fn process_cmd(
     }
 }
 
+#[allow(clippy::similar_names)]
 fn decoder_loop(
     cmd_rx: &Receiver<DecoderCmd>,
     pkt_tx: &Sender<AudioPacket>,

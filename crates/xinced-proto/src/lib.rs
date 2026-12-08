@@ -488,6 +488,7 @@ pub struct LibraryCache {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DaemonState {
     pub is_playing: bool,
     pub is_paused: bool,
@@ -576,6 +577,8 @@ pub struct DaemonState {
     pub resume_on_startup: bool,
     #[serde(default)]
     pub smart_shuffle_bias: bool,
+    #[serde(default)]
+    pub peak_output_dbfs: f32,
     pub last_error: Option<String>,
 }
 
@@ -629,6 +632,7 @@ pub enum ClientRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonResponse {
     Pong,
     Ack,

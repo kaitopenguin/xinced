@@ -1,8 +1,9 @@
+use crate::asset_worker::{AssetRequest, AssetWorker};
 use crate::assets::{CoverArtBundle, IconSet};
 use crate::i18n::{self, BackdropStyle, Language, UiSettings};
 use crate::input::{ActionEvent, InputLayoutMode};
 use crate::ipc_client::IpcClient;
-use crate::lyrics::{load_lyrics_for_track_meta, LyricLine, LyricWord, ParsedLyrics};
+use crate::lyrics::{LyricLine, LyricWord, ParsedLyrics};
 use crate::text::{FontEngine, FontFace};
 use crate::theme::{
     draw_rounded_border, fill_rounded_rect_aa, LyricsBlurLevel, Spring, ThemeColors, ThemeId,
@@ -46,17 +47,6 @@ pub enum NowPlayingMode {
 }
 
 impl NowPlayingMode {
-    pub const ALL: [Self; 8] = [
-        Self::SplitView,
-        Self::FullscreenLyrics,
-        Self::TheatreView,
-        Self::VisualizerStudio,
-        Self::DualAnalogVuMeter,
-        Self::Cassette,
-        Self::VinylTurntable,
-        Self::AudiophileTelemetry,
-    ];
-
     #[must_use]
     pub const fn bit(self) -> u8 {
         match self {
@@ -129,17 +119,6 @@ impl LibraryTab {
         Self::Songs,
         Self::SmartLists,
     ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Folders => "Folders",
-            Self::Albums => "Albums",
-            Self::Artists => "Artists",
-            Self::Songs => "Songs",
-            Self::SmartLists => "Smart Lists",
-        }
-    }
 
     #[must_use]
     pub const fn label_with(self, lang: Language) -> &'static str {
@@ -222,18 +201,6 @@ impl SettingsTab {
     ];
 
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AudioDac => "Audio & DAC",
-            Self::AudioLab => "Audio Lab",
-            Self::Appearance => "Appearance",
-            Self::Lyrics => "Lyrics Sync",
-            Self::PowerCool => "Power & Cool",
-            Self::Controls => "Input & Remap",
-        }
-    }
-
-    #[must_use]
     pub const fn label_with(self, lang: Language) -> &'static str {
         let s = i18n::strings(lang);
         match self {
@@ -249,9 +216,9 @@ impl SettingsTab {
     #[must_use]
     pub const fn row_count(self) -> usize {
         match self {
-            Self::AudioDac => 7,
+            Self::AudioDac => 8,
             Self::AudioLab => 7,
-            Self::Appearance => 7,
+            Self::Appearance => 8,
             Self::Lyrics => 7,
             Self::PowerCool => 7,
             Self::Controls => 6,
@@ -317,6 +284,10 @@ pub struct AppState<'a> {
     pub input_diag: String,
     pub lyrics: ParsedLyrics,
     pub loaded_lyrics_track: u32,
+    pub requested_assets_track: u32,
+    glyph_prewarm_cursor: usize,
+    prewarm_done_for_track: Option<u32>,
+    pub asset_worker: AssetWorker,
     wrapped_lyrics: Vec<Vec<WrappedSubLine>>,
     wrapped_cache_key: Option<(u32, NowPlayingMode)>,
     pub cover: CoverArtBundle<'a>,
@@ -379,6 +350,10 @@ impl<'a> AppState<'a> {
             input_diag: String::from("Press any button to inspect raw code"),
             lyrics: ParsedLyrics::default(),
             loaded_lyrics_track: 0,
+            requested_assets_track: 0,
+            glyph_prewarm_cursor: 0,
+            prewarm_done_for_track: None,
+            asset_worker: AssetWorker::new(),
             wrapped_lyrics: Vec::new(),
             wrapped_cache_key: None,
             cover,
@@ -585,16 +560,16 @@ impl<'a> AppState<'a> {
 
                 let mut recent_add = self.tracks.clone();
                 recent_add.sort_by(|a, b| b.added_ts.cmp(&a.added_ts));
-                let ra_ids: Vec<u32> = recent_add.iter().take(50).map(|t| t.id).collect();
+                let recent_add_ids: Vec<u32> = recent_add.iter().take(50).map(|t| t.id).collect();
                 self.rows.push(ListRow::Group {
                     title: s.recently_added.to_string(),
-                    subtitle: format!("{} {unit}", ra_ids.len()),
-                    track_ids: ra_ids,
+                    subtitle: format!("{} {unit}", recent_add_ids.len()),
+                    track_ids: recent_add_ids,
                 });
 
                 let mut recent_play = self.tracks.clone();
                 recent_play.sort_by(|a, b| b.last_played_ts.cmp(&a.last_played_ts));
-                let rp_ids: Vec<u32> = recent_play
+                let recent_play_ids: Vec<u32> = recent_play
                     .iter()
                     .filter(|t| t.last_played_ts > 0)
                     .take(50)
@@ -602,8 +577,8 @@ impl<'a> AppState<'a> {
                     .collect();
                 self.rows.push(ListRow::Group {
                     title: s.recently_played.to_string(),
-                    subtitle: format!("{} {unit}", rp_ids.len()),
-                    track_ids: rp_ids,
+                    subtitle: format!("{} {unit}", recent_play_ids.len()),
+                    track_ids: recent_play_ids,
                 });
             }
         }
@@ -1340,6 +1315,13 @@ impl<'a> AppState<'a> {
                     self.set_toast(if next_mem { "Per-Device Memory: ON" } else { "Per-Device Memory: OFF" });
                 }
             }
+            (SettingsTab::AudioDac, 7) => {
+                let next_p = (self.daemon.preamp_db + if dir >= 0 { 1.0 } else { -1.0 }).clamp(0.0, 12.0);
+                if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetPreamp(next_p)) {
+                    self.sync_daemon_state(st);
+                    self.set_toast(format!("Output Preamp / Master Gain: {next_p:+.1} dB"));
+                }
+            }
 
             // 2. DSP & Equalizer (10-Band PEQ, AutoEQ, ReplayGain, Preamp, Crossfeed, Transition)
             (SettingsTab::AudioLab, 0) => {
@@ -1410,7 +1392,7 @@ impl<'a> AppState<'a> {
                 }
             }
             (SettingsTab::AudioLab, 4) => {
-                let next_p = (self.daemon.preamp_db + if dir >= 0 { 0.5 } else { -0.5 }).clamp(-6.0, 6.0);
+                let next_p = (self.daemon.preamp_db + if dir >= 0 { 0.5 } else { -0.5 }).clamp(-6.0, 12.0);
                 if let Ok(DaemonResponse::State(st)) = ipc.request(&ClientRequest::SetPreamp(next_p)) {
                     self.sync_daemon_state(st);
                     self.set_toast(format!("Preamp: {next_p:+.1} dB"));
@@ -1462,6 +1444,16 @@ impl<'a> AppState<'a> {
                 }
             }
             (SettingsTab::Appearance, 1) => {
+                self.language = self.language.toggle();
+                self.save_ui_settings();
+                self.rebuild_rows();
+                self.set_toast(format!(
+                    "{}: {}",
+                    i18n::strings(self.language).language_label,
+                    self.language.label()
+                ));
+            }
+            (SettingsTab::Appearance, 2) => {
                 self.backdrop_style = if dir >= 0 {
                     self.backdrop_style.next()
                 } else {
@@ -1474,23 +1466,23 @@ impl<'a> AppState<'a> {
                     self.backdrop_style.label(self.language)
                 ));
             }
-            (SettingsTab::Appearance, 2) => {
+            (SettingsTab::Appearance, 3) => {
                 let next_blur = (i16::from(self.ui_cfg.blur_intensity) + if dir >= 0 { 10 } else { -10 }).clamp(10, 100) as u8;
                 self.ui_cfg.blur_intensity = next_blur;
                 self.save_ui_settings();
                 self.set_toast(format!("Blur Intensity: {next_blur}%"));
             }
-            (SettingsTab::Appearance, 3) => {
+            (SettingsTab::Appearance, 4) => {
                 let next_dim = (i16::from(self.ui_cfg.backdrop_dimming) + if dir >= 0 { 5 } else { -5 }).clamp(10, 80) as u8;
                 self.ui_cfg.backdrop_dimming = next_dim;
                 self.save_ui_settings();
                 self.set_toast(format!("Backdrop Dimming: {next_dim}%"));
             }
-            (SettingsTab::Appearance, 4) => {
+            (SettingsTab::Appearance, 5) => {
                 self.np_mode = self.np_mode.next_enabled(self.ui_cfg.enabled_views_mask);
                 self.set_toast(format!("View: {}", self.np_mode.label()));
             }
-            (SettingsTab::Appearance, 5) => {
+            (SettingsTab::Appearance, 6) => {
                 self.ui_cfg.visualizer_style = (self.ui_cfg.visualizer_style + if dir >= 0 { 1 } else { 2 }) % 3;
                 self.save_ui_settings();
                 self.set_toast(format!(
@@ -1498,7 +1490,7 @@ impl<'a> AppState<'a> {
                     VisualizerStyle::from_u8(self.ui_cfg.visualizer_style).label()
                 ));
             }
-            (SettingsTab::Appearance, 6) => {
+            (SettingsTab::Appearance, 7) => {
                 let next_s = (i16::from(self.ui_cfg.visualizer_sens_db) + if dir >= 0 { 2 } else { -2 }).clamp(-12, 12) as i8;
                 self.ui_cfg.visualizer_sens_db = next_s;
                 self.save_ui_settings();
@@ -1699,11 +1691,11 @@ impl<'a> AppState<'a> {
                 row = 0;
             }
             ActionEvent::Up => {
-                let cnt = SettingsTab::ALL[tab.min(total_tabs - 1)].row_count();
+                let cnt = SettingsTab::ALL.get(tab.min(total_tabs - 1)).map_or(1, |t| t.row_count());
                 row = if row == 0 { cnt - 1 } else { row - 1 };
             }
             ActionEvent::Down => {
-                let cnt = SettingsTab::ALL[tab.min(total_tabs - 1)].row_count();
+                let cnt = SettingsTab::ALL.get(tab.min(total_tabs - 1)).map_or(1, |t| t.row_count());
                 row = (row + 1) % cnt;
             }
             ActionEvent::Left => self.adjust_setting_row(tab, row, -1, ipc),
@@ -1834,15 +1826,18 @@ impl<'a> AppState<'a> {
                         } else {
                             cur - 1
                         };
-                        if let Ok(DaemonResponse::State(st)) =
-                            ipc.request(&ClientRequest::SetEqPreset(EqPreset::ALL[nxt]))
-                        {
-                            self.daemon = st;
+                        if let Some(&preset) = EqPreset::ALL.get(nxt) {
+                            if let Ok(DaemonResponse::State(st)) =
+                                ipc.request(&ClientRequest::SetEqPreset(preset))
+                            {
+                                self.daemon = st;
+                            }
                         }
                     }
                     1..=5 => {
                         let band = row - 1;
-                        let g = (self.daemon.eq_gains_db[band] + dir * 0.5).clamp(-12.0, 12.0);
+                        let cur_g = self.daemon.eq_gains_db.get(band).copied().unwrap_or(0.0);
+                        let g = (cur_g + dir * 0.5).clamp(-12.0, 12.0);
                         if let Ok(DaemonResponse::State(st)) =
                             ipc.request(&ClientRequest::SetEqBand { band, gain_db: g })
                         {
@@ -1858,7 +1853,7 @@ impl<'a> AppState<'a> {
                         }
                     }
                     7 => {
-                        let p = (self.daemon.preamp_db + dir * 0.5).clamp(-6.0, 6.0);
+                        let p = (self.daemon.preamp_db + dir * 0.5).clamp(-6.0, 12.0);
                         if let Ok(DaemonResponse::State(st)) =
                             ipc.request(&ClientRequest::SetPreamp(p))
                         {
@@ -1894,10 +1889,12 @@ impl<'a> AppState<'a> {
                         } else {
                             cur_idx - 1
                         };
-                        if let Ok(DaemonResponse::State(st)) =
-                            ipc.request(&ClientRequest::SetSleepTimerMins(steps[nxt_idx]))
-                        {
-                            self.daemon = st;
+                        if let Some(&mins) = steps.get(nxt_idx) {
+                            if let Ok(DaemonResponse::State(st)) =
+                                ipc.request(&ClientRequest::SetSleepTimerMins(mins))
+                            {
+                                self.daemon = st;
+                            }
                         }
                     }
                     10 => {
@@ -2095,7 +2092,7 @@ impl<'a> AppState<'a> {
             }
             ActionEvent::A => {
                 if mode_search {
-                    if let Some(ch) = KBD_ROWS[kbd_row].chars().nth(kbd_col) {
+                    if let Some(ch) = KBD_ROWS.get(kbd_row).and_then(|r| r.chars().nth(kbd_col)) {
                         match ch {
                             '<' => {
                                 self.search_query.pop();
@@ -2149,13 +2146,64 @@ impl<'a> AppState<'a> {
             .collect();
     }
 
+    fn prewarm_lyric_window(&self, fonts: &mut FontEngine<'a>, start_idx: usize, count: usize) {
+        let (_, _, _, _, font_px, _, _) = lyric_pane_layout(self.np_mode);
+        let base_sz = if self.np_mode == NowPlayingMode::FullscreenLyrics {
+            self.ui_cfg.lyrics_font_px
+        } else {
+            font_px
+        };
+        let end_idx = (start_idx + count).min(self.wrapped_lyrics.len());
+        for i in start_idx..end_idx {
+            let is_backing = self.lyrics.lines.get(i).is_some_and(|l| l.is_backing);
+            let sz = if is_backing { base_sz.saturating_sub(6) } else { base_sz };
+            if let Some(subs) = self.wrapped_lyrics.get(i) {
+                for sub in subs {
+                    let _ = fonts.ensure_cached(FontFace::InterBold, sz, &sub.text);
+                    let _ = fonts.ensure_cached(FontFace::InterSemiBold, sz, &sub.text);
+                }
+            }
+        }
+    }
+
+    fn prewarm_lyric_progressive(&mut self, fonts: &mut FontEngine<'a>, max_new_lines: usize) -> bool {
+        if self.glyph_prewarm_cursor >= self.wrapped_lyrics.len() {
+            return false;
+        }
+        let (_, _, _, _, font_px, _, _) = lyric_pane_layout(self.np_mode);
+        let base_sz = if self.np_mode == NowPlayingMode::FullscreenLyrics {
+            self.ui_cfg.lyrics_font_px
+        } else {
+            font_px
+        };
+        let mut rasterized = 0_usize;
+        while self.glyph_prewarm_cursor < self.wrapped_lyrics.len() && rasterized < max_new_lines {
+            let i = self.glyph_prewarm_cursor;
+            let is_backing = self.lyrics.lines.get(i).is_some_and(|l| l.is_backing);
+            let sz = if is_backing { base_sz.saturating_sub(6) } else { base_sz };
+            if let Some(subs) = self.wrapped_lyrics.get(i) {
+                for sub in subs {
+                    if fonts.ensure_cached(FontFace::InterSemiBold, sz, &sub.text) {
+                        rasterized += 1;
+                    }
+                    if fonts.ensure_cached(FontFace::InterBold, sz, &sub.text) {
+                        rasterized += 1;
+                    }
+                }
+            }
+            self.glyph_prewarm_cursor += 1;
+        }
+        self.glyph_prewarm_cursor < self.wrapped_lyrics.len()
+    }
+
     pub fn update_animations(
         &mut self,
         dt: f32,
         creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
-        fonts: &FontEngine<'a>,
+        fonts: &mut FontEngine<'a>,
     ) -> bool {
         let mut animating = false;
+        self.asset_worker.poll();
 
         if self.seeking_active && self.seek_hide_at.elapsed().as_secs_f32() > 1.8 {
             self.seeking_active = false;
@@ -2166,43 +2214,75 @@ impl<'a> AppState<'a> {
             animating = true;
         }
 
-        // Sync cover art & lyrics if track changed
+        // Zero-stutter async cover art & lyrics pipeline
+        let mut just_loaded_lyrics = false;
         if let Some(tid) = self.daemon.current_track_id {
-            if self.cover.track_id != tid {
+            if self.requested_assets_track != tid {
+                self.requested_assets_track = tid;
+                self.lyrics = ParsedLyrics::default();
+                self.wrapped_lyrics.clear();
+                self.wrapped_cache_key = None;
+                self.lyric_scroll = Spring::new(0.0);
+                self.glyph_prewarm_cursor = 0;
+                self.active_lyric_line_id = None;
+                self.past_lyric_line_id = None;
+
                 if let Some(tr) = self.tracks.iter().find(|t| t.id == tid).cloned() {
-                    if let Ok(bundle) = CoverArtBundle::load_for_track(
-                        tid,
-                        &tr.path,
-                        self.theme,
-                        self.lyrics_blur,
-                        creator,
-                    ) {
+                    self.asset_worker.request_track(AssetRequest {
+                        track_id: tid,
+                        audio_path: tr.path,
+                        title: Some(tr.title),
+                        artist: Some(tr.display_artist),
+                        theme: self.theme,
+                        blur_level: self.lyrics_blur,
+                        is_prewarm: false,
+                    });
+                }
+            }
+
+            if self.cover.track_id != tid || self.loaded_lyrics_track != tid {
+                if let Some(payload) = self.asset_worker.take_ready(tid) {
+                    if let Ok(bundle) = CoverArtBundle::from_prepared(payload.assets, creator) {
                         self.cover = bundle;
                         self.backdrop_dirty = false;
                     }
+                    self.loaded_lyrics_track = tid;
+                    self.lyrics = payload.lyrics.unwrap_or_default();
+                    self.wrapped_cache_key = None;
+                    self.lyric_scroll = Spring::new(0.0);
+                    self.glyph_prewarm_cursor = 0;
+                    just_loaded_lyrics = true;
+                } else {
+                    animating = true;
                 }
             } else if self.backdrop_dirty {
                 self.cover
                     .rebuild_backdrops(self.theme, self.lyrics_blur, creator);
                 self.backdrop_dirty = false;
             }
-            if self.loaded_lyrics_track != tid {
-                self.loaded_lyrics_track = tid;
-                self.lyrics = self
-                    .tracks
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .and_then(|t| {
-                        load_lyrics_for_track_meta(
-                            &t.path,
-                            Some(&t.title),
-                            Some(&t.display_artist),
-                        )
-                        .ok()
-                    })
-                    .unwrap_or_default();
-                self.wrapped_cache_key = None;
-                self.lyric_scroll = Spring::new(0.0);
+
+            // Look-ahead pre-warming for the next queued track (< 5s remaining)
+            if self.daemon.duration_ms > 5_000
+                && self.daemon.duration_ms.saturating_sub(self.daemon.position_ms) <= 5_500
+                && !self.tracks.is_empty()
+            {
+                if let Some(cur_idx) = self.tracks.iter().position(|t| t.id == tid) {
+                    let nxt_idx = (cur_idx + 1) % self.tracks.len();
+                    if let Some(nxt_tr) = self.tracks.get(nxt_idx) {
+                        if nxt_tr.id != tid && self.prewarm_done_for_track != Some(nxt_tr.id) {
+                            self.prewarm_done_for_track = Some(nxt_tr.id);
+                            self.asset_worker.request_track(AssetRequest {
+                                track_id: nxt_tr.id,
+                                audio_path: nxt_tr.path.clone(),
+                                title: Some(nxt_tr.title.clone()),
+                                artist: Some(nxt_tr.display_artist.clone()),
+                                theme: self.theme,
+                                blur_level: self.lyrics_blur,
+                                is_prewarm: true,
+                            });
+                        }
+                    }
+                }
             }
         } else if self.backdrop_dirty {
             self.cover
@@ -2235,6 +2315,12 @@ impl<'a> AppState<'a> {
         self.ensure_wrapped_lyrics(fonts);
         let pos_ms = self.lyrics_pos_ms();
         let active = self.lyrics.active_line_index(pos_ms);
+        if just_loaded_lyrics && !self.wrapped_lyrics.is_empty() {
+            let start = active.unwrap_or(0);
+            self.prewarm_lyric_window(fonts, start, 5);
+        } else if self.prewarm_lyric_progressive(fonts, 2) {
+            animating = true;
+        }
         if active != self.active_lyric_line_id {
             self.past_lyric_line_id = self.active_lyric_line_id;
             self.active_lyric_line_id = active;
@@ -3020,7 +3106,8 @@ impl<'a> AppState<'a> {
             return;
         };
 
-        // Left Column (420px)
+        // Left Column (strict 368px clip bounds)
+        canvas.set_clip_rect(Some(Rect::new(32, 84, 368, 636)));
         let art_x = 40;
         let art_y = 92;
 
@@ -3216,6 +3303,57 @@ impl<'a> AppState<'a> {
         };
         draw_icon(canvas, icons, rep_icon, 24, art_x + 278, ctrl_y + 4, rep_col);
 
+        // Volume bar + Real-Time Peak Output Level (dBFS)
+        let vol_y = ctrl_y + 48;
+        let vol_pct = (self.daemon.volume * 100.0).round() as u32;
+        let vol_str = format!("VOL {vol_pct}%");
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::JetBrainsMono,
+            11,
+            &vol_str,
+            art_x,
+            vol_y,
+            20,
+            th.text_muted,
+        );
+        let vbar_x = art_x + 64;
+        let vbar_w = 148;
+        let vbar_y = vol_y + 8;
+        fill_rounded_rect_aa(canvas, vbar_x, vbar_y, vbar_w, 4, 2, th.pill_bg);
+        let vfill = ((f32::from(vbar_w as u16) * self.daemon.volume.clamp(0.0, 1.0)).round() as i32)
+            .max(if vol_pct > 0 { 4 } else { 0 });
+        if vfill > 0 {
+            fill_rounded_rect_aa(canvas, vbar_x, vbar_y, vfill, 4, 2, th.accent);
+        }
+        let peak_db = self.daemon.peak_output_dbfs;
+        let peak_str = if peak_db <= -89.0 {
+            "PEAK -- dBFS".to_string()
+        } else {
+            format!("PEAK {peak_db:+.1} dBFS")
+        };
+        let peak_col = if peak_db >= -0.15 {
+            Color::RGB(248, 113, 113)
+        } else if peak_db >= -20.0 {
+            Color::RGB(52, 211, 153)
+        } else if peak_db <= -89.0 {
+            th.text_dim
+        } else {
+            ACCENT_AMBER
+        };
+        let pw = fonts.measure_width(FontFace::JetBrainsMono, 11.0, &peak_str) as i32;
+        fonts.draw_text_centered_y(
+            canvas,
+            FontFace::JetBrainsMono,
+            11,
+            &peak_str,
+            art_x + 340 - pw,
+            vol_y,
+            20,
+            peak_col,
+        );
+        canvas.set_clip_rect(Some(Rect::new(0, 0, WIN_W as u32, WIN_H as u32)));
+
         // Right Column (540px with clean right margin): Spicy Lyrics
         let (x, y, w, h, font_px, subline_h, para_gap) = lyric_pane_layout(NowPlayingMode::SplitView);
         self.render_spicy_lyrics_pane(canvas, fonts, x, y, w, h, font_px, subline_h, para_gap);
@@ -3357,12 +3495,12 @@ impl<'a> AppState<'a> {
     ) {
         if self.lyrics.lines.is_empty() {
             let th = self.theme.colors();
-            let s = i18n::strings(self.language);
+            let loc = i18n::strings(self.language);
             fonts.draw_text(
                 canvas,
                 FontFace::InterSemiBold,
                 22,
-                s.no_lyrics_found,
+                loc.no_lyrics_found,
                 x,
                 y + h / 2 - 20,
                 th.text_dim,
@@ -3381,7 +3519,7 @@ impl<'a> AppState<'a> {
         let line_count = self.lyrics.lines.len().min(self.wrapped_lyrics.len());
 
         for i in 0..line_count {
-            let is_backing = self.lyrics.lines[i].is_backing;
+            let is_backing = self.lyrics.lines.get(i).is_some_and(|l| l.is_backing);
             let is_active = active_idx == Some(i);
             let dist = active_idx.map_or(i as i32, |a| (i as i32) - (a as i32));
             let depth_alpha: u8 = if is_active {
@@ -3416,57 +3554,60 @@ impl<'a> AppState<'a> {
                 FontFace::InterSemiBold
             };
 
-            let sub_count = self.wrapped_lyrics[i].len().max(1);
+            let sub_count = self.wrapped_lyrics.get(i).map_or(1, |s| s.len().max(1));
             let block_h = (sub_count as i32) * subline_h + para_gap;
 
             if cursor_y + block_h >= y - 40 && cursor_y <= y + h + 40 {
-                for sub_i in 0..self.wrapped_lyrics[i].len() {
+                let subs_len = self.wrapped_lyrics.get(i).map_or(0, Vec::len);
+                for sub_i in 0..subs_len {
                     let sy = cursor_y + (sub_i as i32) * subline_h;
-                    let sub_text = &self.wrapped_lyrics[i][sub_i].text;
-                    let line_w = fonts.measure_width(face, f32::from(sz), sub_text) as i32;
+                    let (sub_text, words_empty, word_count, sweep_px) = {
+                        let Some(sub) = self.wrapped_lyrics.get(i).and_then(|v| v.get(sub_i)) else {
+                            continue;
+                        };
+                        let sw_px = if sub.words.is_empty() || !self.ui_cfg.word_sweep_enabled {
+                            fonts.measure_width(face, f32::from(sz), &sub.text)
+                        } else {
+                            let mut px = 0_u32;
+                            for (wi, word) in sub.words.iter().enumerate() {
+                                let (before_w, after_w) =
+                                    sub.word_spans.get(wi).copied().unwrap_or((0, 0));
+                                if pos_ms >= word.end_ms {
+                                    px = after_w;
+                                } else if pos_ms > word.start_ms {
+                                    let span =
+                                        word.end_ms.saturating_sub(word.start_ms).max(1) as f32;
+                                    let frac =
+                                        ((pos_ms - word.start_ms) as f32 / span).clamp(0.0, 1.0);
+                                    let delta = after_w.saturating_sub(before_w) as f32;
+                                    px = before_w + (delta * frac).round() as u32;
+                                    break;
+                                } else {
+                                    px = before_w;
+                                    break;
+                                }
+                            }
+                            px
+                        };
+                        (sub.text.clone(), sub.words.is_empty(), sub.words.len(), sw_px)
+                    };
+                    let line_w = fonts.measure_width(face, f32::from(sz), &sub_text) as i32;
                     let line_x = if self.ui_cfg.lyrics_align_center {
                         x + ((w - line_w) / 2).max(0)
                     } else {
                         x
                     };
                     if is_active {
-                        if self.wrapped_lyrics[i][sub_i].words.is_empty()
+                        if words_empty
                             || !self.ui_cfg.word_sweep_enabled
                             || self.eco_mode
                             || !self.ui_cfg.word_pop_enabled
                         {
-                            let sweep_px = if self.wrapped_lyrics[i][sub_i].words.is_empty()
-                                || !self.ui_cfg.word_sweep_enabled
-                            {
-                                fonts.measure_width(face, f32::from(sz), sub_text)
-                            } else {
-                                let sub = &self.wrapped_lyrics[i][sub_i];
-                                let mut px = 0_u32;
-                                for (wi, word) in sub.words.iter().enumerate() {
-                                    let (before_w, after_w) =
-                                        sub.word_spans.get(wi).copied().unwrap_or((0, 0));
-                                    if pos_ms >= word.end_ms {
-                                        px = after_w;
-                                    } else if pos_ms > word.start_ms {
-                                        let span =
-                                            word.end_ms.saturating_sub(word.start_ms).max(1) as f32;
-                                        let frac =
-                                            ((pos_ms - word.start_ms) as f32 / span).clamp(0.0, 1.0);
-                                        let delta = after_w.saturating_sub(before_w) as f32;
-                                        px = before_w + (delta * frac).round() as u32;
-                                        break;
-                                    } else {
-                                        px = before_w;
-                                        break;
-                                    }
-                                }
-                                px
-                            };
                             fonts.draw_karaoke_sweep_line(
                                 canvas,
                                 face,
                                 sz,
-                                sub_text,
+                                &sub_text,
                                 line_x,
                                 sy,
                                 sweep_px,
@@ -3476,10 +3617,16 @@ impl<'a> AppState<'a> {
                         } else {
                             // Word-by-word Spicy Lyrics Sweep + 1.04x / -2px Pop
                             let mut word_x = line_x;
-                            for wi in 0..self.wrapped_lyrics[i][sub_i].words.len() {
-                                let w_start = self.wrapped_lyrics[i][sub_i].words[wi].start_ms;
-                                let w_end = self.wrapped_lyrics[i][sub_i].words[wi].end_ms;
-                                let w_text = self.wrapped_lyrics[i][sub_i].words[wi].text.clone();
+                            for wi in 0..word_count {
+                                let Some((w_start, w_end, w_text)) = self
+                                    .wrapped_lyrics
+                                    .get(i)
+                                    .and_then(|v| v.get(sub_i))
+                                    .and_then(|s| s.words.get(wi))
+                                    .map(|wd| (wd.start_ms, wd.end_ms, wd.text.clone()))
+                                else {
+                                    continue;
+                                };
                                 let w_px = fonts.measure_width(face, f32::from(sz), &w_text) as i32;
 
                                 let sweep_frac = if pos_ms >= w_end {
@@ -3502,11 +3649,11 @@ impl<'a> AppState<'a> {
                                     )
                                 } else if pos_ms > w_end {
                                     let since = (pos_ms - w_end) as f32 / 180.0;
-                                    let k = (1.0 - since).clamp(0.0, 1.0);
+                                    let pop_k = (1.0 - since).clamp(0.0, 1.0);
                                     (
-                                        1.0 + 0.04 * k,
-                                        (-2.0 * k).round() as i32,
-                                        (52.0 * k).round() as u8,
+                                        1.0 + 0.04 * pop_k,
+                                        (-2.0 * pop_k).round() as i32,
+                                        (52.0 * pop_k).round() as u8,
                                     )
                                 } else {
                                     (1.0_f32, 0_i32, 0_u8)
@@ -3531,7 +3678,7 @@ impl<'a> AppState<'a> {
                         }
                     } else {
                         let col = Color::RGBA(255, 255, 255, depth_alpha);
-                        fonts.draw_text(canvas, face, sz, sub_text, line_x, sy, col);
+                        fonts.draw_text(canvas, face, sz, &sub_text, line_x, sy, col);
                     }
                 }
             }
@@ -3665,9 +3812,9 @@ impl<'a> AppState<'a> {
         let _ = canvas.fill_rect(Rect::new(0, 0, WIN_W as u32, WIN_H as u32));
 
         let mx = 132;
-        let my = 92;
+        let my = 84;
         let mw = 760;
-        let mh = 560;
+        let mh = 580;
         fill_rounded_rect_aa(canvas, mx, my, mw, mh, 18, th.bg_elevated);
         draw_rounded_border(canvas, mx, my, mw, mh, 18, th.border_subtle);
 
@@ -3700,7 +3847,10 @@ impl<'a> AppState<'a> {
             th.text_dim,
         );
 
-        let cur_tab = SettingsTab::ALL[tab.min(SettingsTab::ALL.len() - 1)];
+        let cur_tab = SettingsTab::ALL
+            .get(tab.min(SettingsTab::ALL.len() - 1))
+            .copied()
+            .unwrap_or(SettingsTab::AudioDac);
         for (i, st_tab) in SettingsTab::ALL.iter().enumerate() {
             let ty = my + 96 + i as i32 * 48;
             let active = i == tab;
@@ -3741,8 +3891,13 @@ impl<'a> AppState<'a> {
                 } else {
                     "RESAMPLED"
                 };
+                let peak_s = if self.daemon.peak_output_dbfs <= -89.0 {
+                    "--".to_string()
+                } else {
+                    format!("{:+.1} dBFS", self.daemon.peak_output_dbfs)
+                };
                 format!(
-                    "{} ({:.1} kHz) · {led}",
+                    "{} ({:.1} kHz) · Peak {peak_s} · {led}",
                     if self.daemon.active_dac_name.is_empty() {
                         "Audio Output"
                     } else {
@@ -3835,6 +3990,12 @@ impl<'a> AppState<'a> {
                     String::new(),
                     Some(self.daemon.per_device_memory),
                 ),
+                (
+                    "Output Preamp / Master Gain",
+                    "Software gain boost (0 dB to +12 dB) for high-impedance IEMs",
+                    format!("{:+.1} dB", self.daemon.preamp_db),
+                    None,
+                ),
             ],
             SettingsTab::AudioLab => {
                 let idx = self.peq_selected_band.min(9);
@@ -3874,8 +4035,8 @@ impl<'a> AppState<'a> {
                         None,
                     ),
                     (
-                        "Preamp Gain (-6..+6 dB)",
-                        "Headroom before EQ & limiter stage",
+                        "Preamp Gain (-6..+12 dB)",
+                        "Headroom & software boost before limiter stage",
                         format!("{:+.1} dB", self.daemon.preamp_db),
                         None,
                     ),
@@ -3902,6 +4063,12 @@ impl<'a> AppState<'a> {
                     "Theme Gallery (51 Themes)",
                     "6 curated categories with color swatches & live preview",
                     self.theme.label().to_string(),
+                    None,
+                ),
+                (
+                    s.language_label,
+                    s.language_desc,
+                    self.language.label().to_string(),
                     None,
                 ),
                 (
@@ -4088,14 +4255,14 @@ impl<'a> AppState<'a> {
         };
 
         for (i, (title, desc, val, toggle_opt)) in rows_data.iter().enumerate() {
-            let ry = my + 142 + i as i32 * 52;
+            let ry = my + 138 + i as i32 * 48;
             let sel = i == row;
             fill_rounded_rect_aa(
                 canvas,
                 rx,
                 ry,
                 rw,
-                46,
+                44,
                 10,
                 if sel { th.bg_card } else { th.pill_bg },
             );
@@ -4104,7 +4271,7 @@ impl<'a> AppState<'a> {
                 rx,
                 ry,
                 rw,
-                48,
+                44,
                 10,
                 if sel { th.accent } else { th.border_subtle },
             );
@@ -4115,7 +4282,7 @@ impl<'a> AppState<'a> {
                 14,
                 title,
                 rx + 14,
-                ry + 7,
+                ry + 6,
                 if sel { th.text_primary } else { th.text_muted },
             );
             let desc_fit = truncate_to_width(fonts, FontFace::InterRegular, 11, desc, (rw - 190) as u32);
@@ -4125,7 +4292,7 @@ impl<'a> AppState<'a> {
                 11,
                 &desc_fit,
                 rx + 14,
-                ry + 27,
+                ry + 25,
                 th.text_dim,
             );
 
@@ -4656,9 +4823,9 @@ fn draw_cassette_reel(
 const fn lyric_pane_layout(mode: NowPlayingMode) -> (i32, i32, i32, i32, u16, i32, i32) {
     match mode {
         NowPlayingMode::FullscreenLyrics | NowPlayingMode::TheatreView => {
-            (96, 86, WIN_W - 192, 620, 34, 48, 26)
+            (72, 72, WIN_W - 144, 620, 34, 52, 26)
         }
-        _ => (432, 76, 540, 620, 26, 38, 20),
+        _ => (432, 76, 540, 620, 26, 40, 20),
     }
 }
 

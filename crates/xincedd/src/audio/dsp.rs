@@ -24,6 +24,7 @@ pub struct ParametricBandSpec {
 
 #[derive(Debug, Clone, Default)]
 pub struct AutoEqProfile {
+    #[allow(dead_code)]
     pub name: String,
     pub preamp_db: f64,
     pub bands: Vec<ParametricBandSpec>,
@@ -199,6 +200,13 @@ impl Biquad64 {
 
         (out_l, out_r)
     }
+
+    pub fn reset_state(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
 }
 
 /// 10-Band 64-bit Parametric Equalizer (used for both 5-band manual EQ and 10-band AutoEQ).
@@ -248,6 +256,12 @@ impl ParametricEq10 {
             }
         }
         (l, r)
+    }
+
+    pub fn reset_state(&mut self) {
+        for b in &mut self.bands {
+            b.reset_state();
+        }
     }
 }
 
@@ -306,6 +320,11 @@ impl BauerCrossfeed64 {
         let out_l = (l + self.lp_r * self.feed_gain) * norm;
         let out_r = (r + self.lp_l * self.feed_gain) * norm;
         (out_l, out_r)
+    }
+
+    pub fn reset_state(&mut self) {
+        self.lp_l = 0.0;
+        self.lp_r = 0.0;
     }
 }
 
@@ -390,12 +409,12 @@ impl SignalGenerator64 {
             }
             AudioLabSignal::PinkNoise => {
                 let w = self.next_white();
-                self.pink_b[0] = 0.99886 * self.pink_b[0] + w * 0.0555179;
-                self.pink_b[1] = 0.99332 * self.pink_b[1] + w * 0.0750759;
-                self.pink_b[2] = 0.96900 * self.pink_b[2] + w * 0.1538520;
-                self.pink_b[3] = 0.86650 * self.pink_b[3] + w * 0.3104856;
-                self.pink_b[4] = 0.55000 * self.pink_b[4] + w * 0.5329522;
-                self.pink_b[5] = -0.7616 * self.pink_b[5] - w * 0.0168980;
+                self.pink_b[0] = 0.99886 * self.pink_b[0] + w * 0.055_517_9;
+                self.pink_b[1] = 0.99332 * self.pink_b[1] + w * 0.075_075_9;
+                self.pink_b[2] = 0.96900 * self.pink_b[2] + w * 0.153_852_0;
+                self.pink_b[3] = 0.86650 * self.pink_b[3] + w * 0.310_485_6;
+                self.pink_b[4] = 0.55000 * self.pink_b[4] + w * 0.532_952_2;
+                self.pink_b[5] = -0.7616 * self.pink_b[5] - w * 0.016_898_0;
                 let pink = (self.pink_b[0]
                     + self.pink_b[1]
                     + self.pink_b[2]
@@ -405,7 +424,7 @@ impl SignalGenerator64 {
                     + self.pink_b[6]
                     + w * 0.5362)
                     * 0.16;
-                self.pink_b[6] = w * 0.115926;
+                self.pink_b[6] = w * 0.115_926;
                 (pink, pink)
             }
             AudioLabSignal::SineSweep => {

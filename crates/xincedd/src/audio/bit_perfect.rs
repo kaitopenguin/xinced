@@ -14,7 +14,9 @@ pub struct SmartResampler64 {
     in_ch1: Vec<f64>,
     out_buf: Vec<Vec<f64>>,
     chunk_size: usize,
+    #[allow(dead_code)]
     pub src_rate: u32,
+    #[allow(dead_code)]
     pub dst_rate: u32,
 }
 
@@ -58,8 +60,8 @@ impl SmartResampler64 {
         if let Ok((_, produced)) = self.sinc.process_into_buffer(&waves_in, &mut self.out_buf, None)
         {
             for i in 0..produced {
-                let ol = self.out_buf[0].get(i).copied().unwrap_or(0.0);
-                let or = self.out_buf[1].get(i).copied().unwrap_or(0.0);
+                let ol = self.out_buf.first().and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+                let or = self.out_buf.get(1).and_then(|c| c.get(i)).copied().unwrap_or(0.0);
                 out_interleaved.push(ol.clamp(-1.0, 1.0));
                 out_interleaved.push(or.clamp(-1.0, 1.0));
             }
@@ -191,41 +193,32 @@ pub fn collect_bit_perfect_candidates(
         .as_deref()
         .unwrap_or("audiocodec")
         .to_ascii_lowercase();
-    let ob_hw = format!("hw:{ob_idx},0");
     let ob_plug = format!("plughw:{ob_idx},0");
 
-    let onboard_pats: Vec<&str> = match mix_mode {
-        PlaybackMixMode::BitPerfectExclusive => vec![
-            ob_hw.as_str(),
-            ob_plug.as_str(),
-            "hw:0,0",
-            "plughw:0,0",
-            ob_id_l.as_str(),
-            "default",
-            "dmix",
-        ],
-        PlaybackMixMode::SharedGameMix => vec![
-            "default",
-            "dmix",
-            ob_plug.as_str(),
-            "plughw:0,0",
-            ob_hw.as_str(),
-            "hw:0,0",
-        ],
-    };
+    // For internal TrimUI Brick Pro audio, ALWAYS route through ALSA `default` / `plug:dmix`
+    // (`48000 Hz`, 2ch, `S16_LE`/`F32`) so firmware PA & 3.5mm jack switching work cleanly.
+    // Never force `hw:0,0` for onboard audio.
+    let onboard_pats: Vec<&str> = vec![
+        "default",
+        "plug:dmix",
+        "dmix",
+        "sysdefault",
+        ob_plug.as_str(),
+        "plughw:0,0",
+        ob_id_l.as_str(),
+    ];
 
     for pat in onboard_pats {
         for dev in &dev_list {
             let nl = dev.name().unwrap_or_default().to_ascii_lowercase();
             if nl == pat || nl.starts_with(pat) || nl.contains(pat) {
-                let is_hw = nl.starts_with("hw:") || nl.starts_with("plughw:");
-                push_dev(dev.clone(), false, is_hw);
+                push_dev(dev.clone(), false, false);
             }
         }
     }
 
     if let Some(def) = host.default_output_device() {
-        push_dev(def, want_usb && info.usb_card_name.is_some(), false);
+        push_dev(def, want_usb && info.usb_card_idx.is_some(), false);
     }
     for dev in dev_list {
         push_dev(dev, false, false);
@@ -239,14 +232,15 @@ pub fn collect_bit_perfect_candidates(
         };
 
         let mut sr_candidates: Vec<u32> = Vec::new();
-        if desired_sr >= 44_100 {
+        if is_usb && desired_sr >= 44_100 {
             let best_int = choose_integer_target_rate(desired_sr, &info.capabilities.supported_rates);
             sr_candidates.push(best_int);
             if desired_sr != best_int {
                 sr_candidates.push(desired_sr);
             }
         }
-        for &r in &[96_000, 48_000, 44_100, def_sr] {
+        // Standard 48000 Hz first for internal Brick Pro `default` / `plug:dmix` path
+        for &r in &[48_000, 44_100, 96_000, def_sr] {
             if !sr_candidates.contains(&r) {
                 sr_candidates.push(r);
             }

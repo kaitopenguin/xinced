@@ -7,6 +7,7 @@ use xinced_proto::{AudioOutputMode, CrossfeedLevel, GainMode, PlaybackMixMode};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceKind {
     InternalSpeaker,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     InternalHeadphone,
     UsbDac {
         vid: Option<String>,
@@ -155,6 +156,7 @@ impl DeviceProfileStore {
 
 /// Commercial USB DAC VID/PID name lookup table for UAC1/UAC2 dongles.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn lookup_commercial_dac_name(vid: &str, pid: &str, fallback_desc: &str) -> String {
     let v = vid.trim().to_ascii_lowercase();
     let p = pid.trim().to_ascii_lowercase();
@@ -390,14 +392,16 @@ pub fn probe_dac_info() -> DacProbeInfo {
                     .unwrap_or_default();
                 let stream_lower = stream_txt.to_ascii_lowercase();
 
-                let is_onboard = lower.contains("audiocodec")
+        let is_onboard = card_idx == 0
+                    || lower.contains("audiocodec")
                     || lower.contains("sun50i")
                     || lower.contains("sunxi")
                     || lower.contains("hdmi");
-                let is_usb = !is_onboard
-                    || lower.contains("usb")
-                    || !mixer_txt.is_empty()
-                    || !stream_lower.is_empty();
+                let is_usb = card_idx >= 1
+                    && (!is_onboard
+                        || lower.contains("usb")
+                        || !mixer_txt.is_empty()
+                        || !stream_lower.is_empty());
 
                 if is_usb && info.usb_card_idx.is_none() {
                     let (vid, pid, prod) = read_usb_vid_pid_for_card(card_idx);
@@ -500,111 +504,19 @@ pub fn probe_dac_info() -> DacProbeInfo {
     }
 }
 
-/// Configure Allwinner A133P ALSA mixer routing for onboard Speaker vs 3.5mm Headphone.
-pub fn route_allwinner_audio(onboard_card_idx: u32, headphones_plugged: bool) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::process::Command;
-        let card_s = onboard_card_idx.to_string();
-        let run = |args: &[&str]| {
-            let _ = Command::new("amixer").args(args).status();
-        };
+/// Card 0 ALSA routing is intentionally left to TrimUI Brick Pro's firmware/tinyalsa daemon
+/// so external speaker & 3.5mm headphone switching work automatically without register conflicts.
+pub fn route_allwinner_audio(_onboard_card_idx: u32, _headphones_plugged: bool) {}
 
-        for cset_arg in [
-            "name='Left Output Mixer DACL' 1",
-            "name='Right Output Mixer DACR' 1",
-            "name='LINEOUT Output Select' 1",
-            "name='LINEOUT Switch' 1",
-            "name='Lineout Switch' 1",
-        ] {
-            run(&["-q", "-c", &card_s, "cset", cset_arg]);
-        }
-        for ctl in [
-            "DAC",
-            "Line Out",
-            "Lineout",
-            "DACL Mixer AIF1DA0L",
-            "DACR Mixer AIF1DA0R",
-        ] {
-            run(&["-q", "-c", &card_s, "sset", ctl, "unmute"]);
-            run(&["-q", "-c", &card_s, "sset", ctl, "on"]);
-        }
-        for ctl in [
-            "DAC Volume",
-            "DAC volume",
-            "digital volume",
-            "LINEOUT volume",
-            "lineout volume",
-        ] {
-            run(&["-q", "-M", "-c", &card_s, "sset", ctl, "100%"]);
-        }
-
-        if headphones_plugged {
-            run(&["-q", "-c", &card_s, "cset", "name='External Speaker Switch' 0"]);
-            run(&["-q", "-c", &card_s, "cset", "name='Headphone Switch' 1"]);
-            run(&["-q", "-c", &card_s, "cset", "name='HPOUT Switch' 1"]);
-            for ctl in ["External Speaker", "Speaker", "SPK", "SPK Switch"] {
-                run(&["-q", "-c", &card_s, "sset", ctl, "mute"]);
-                run(&["-q", "-c", &card_s, "sset", ctl, "off"]);
-            }
-            for ctl in ["Headphone", "Headphone Switch", "HPOUT", "HPOUT Switch"] {
-                run(&["-q", "-c", &card_s, "sset", ctl, "unmute"]);
-                run(&["-q", "-c", &card_s, "sset", ctl, "on"]);
-            }
-            for ctl in ["Headphone", "Headphone volume", "Headphone Volume", "HPOUT", "HPOUT volume"] {
-                run(&["-q", "-c", &card_s, "sset", ctl, "100%"]);
-            }
-            run(&["-q", "-c", &card_s, "sset", "Speaker Function", "headphone"]);
-        } else {
-            run(&["-q", "-c", &card_s, "cset", "name='Headphone Switch' 0"]);
-            run(&["-q", "-c", &card_s, "cset", "name='External Speaker Switch' 1"]);
-            for ctl in ["Headphone", "Headphone Switch", "HPOUT"] {
-                run(&["-q", "-c", &card_s, "sset", ctl, "mute"]);
-                run(&["-q", "-c", &card_s, "sset", ctl, "off"]);
-            }
-            for ctl in [
-                "External Speaker",
-                "Speaker",
-                "SPK",
-                "SPK Switch",
-                "Lineout Switch",
-            ] {
-                run(&["-q", "-c", &card_s, "sset", ctl, "unmute"]);
-                run(&["-q", "-c", &card_s, "sset", ctl, "on"]);
-            }
-            run(&["-q", "-M", "-c", &card_s, "sset", "Speaker", "100%"]);
-            run(&["-q", "-M", "-c", &card_s, "sset", "SPK", "100%"]);
-            run(&["-q", "-c", &card_s, "sset", "Speaker Function", "spk"]);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (onboard_card_idx, headphones_plugged);
-    }
-}
-
-/// Unmute and set ALSA hardware mixer to 100% (0 dB) so software 64-bit volume works cleanly.
-/// Returns `false` so `xincedd` always uses precision 64-bit software volume + TPDF dither
-/// instead of `-M` logarithmic hardware attenuation that can silence UAC2/3.5mm outputs.
+/// Never override card 0 hardware mixer registers. For external USB DACs (`card >= 1`),
+/// keep hardware mixer unmuted at 100% (0 dB) and return `false` so precision 64-bit
+/// software volume operates linearly (`100% == 1.0`) without double attenuation.
 pub fn sync_hw_dac_volume(card_idx: u32, _vol_0_1: f32) -> bool {
     #[cfg(target_os = "linux")]
-    {
+    if card_idx >= 1 {
         use std::process::Command;
         let card_s = card_idx.to_string();
-        for ctl in [
-            "PCM",
-            "Headphone",
-            "Headphone volume",
-            "Headphone Volume",
-            "Speaker",
-            "DAC volume",
-            "DAC Volume",
-            "digital volume",
-            "LINEOUT volume",
-            "Line Out",
-            "DAC",
-            "Master",
-        ] {
+        for ctl in ["PCM", "Headphone", "Speaker", "Master", "DAC"] {
             let _ = Command::new("amixer")
                 .args(["-q", "-c", &card_s, "sset", ctl, "100%", "unmute"])
                 .status();

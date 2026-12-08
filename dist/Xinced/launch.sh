@@ -4,6 +4,9 @@ cd "$APP_DIR" || exit 1
 
 export HOME="/mnt/SDCARD"
 export LD_LIBRARY_PATH="$APP_DIR/lib:/usr/trimui/lib:/usr/lib:/lib:$LD_LIBRARY_PATH"
+export SDL_VIDEODRIVER=mali
+export SDL_AUDIODRIVER=alsa
+export LIBASOUND_THREAD_SAFE=0
 export SDL_NOMOUSE=1
 
 # TrimUI Brick Pro SDL2 GameController Mapping (Physical A=b1/East, B=b0/South, X=b2/North, Y=b3/West)

@@ -67,6 +67,92 @@ pub fn rgba_to_texture<'a>(
     Ok(tex)
 }
 
+pub struct PreparedTrackAssets {
+    pub track_id: u32,
+    pub art_340_rgba: Option<Vec<u8>>,
+    pub art_36_rgba: Option<Vec<u8>>,
+    pub glow_rgba: Vec<u8>,
+    pub backdrop_rgba: Vec<u8>,
+    pub backdrop_full_rgba: Vec<u8>,
+    pub orbital_64_rgba: Vec<u8>,
+    pub avg_luminance: f32,
+    pub palette: Palette3,
+    pub raw_cover: Option<RgbaImage>,
+}
+
+/// CPU-only track asset preparation safe to run on a background worker thread.
+/// Performs cover decoding, resizing, SDF corner masking, blur generation, and palette extraction
+/// without touching SDL2 textures.
+pub fn prepare_track_assets_cpu(
+    track_id: u32,
+    audio_path: &str,
+    theme: ThemeId,
+    blur_level: LyricsBlurLevel,
+) -> PreparedTrackAssets {
+    let img_opt = extract_cover_image(Path::new(audio_path));
+    let palette = img_opt
+        .as_ref()
+        .map_or_else(Palette3::default, Palette3::from_rgba);
+
+    let (art_340_rgba, art_36_rgba, backdrop_rgba, backdrop_full_rgba, orbital_64_rgba, avg_luminance) =
+        if let Some(img) = &img_opt {
+            let mut r340 = image::imageops::resize(
+                img,
+                340,
+                340,
+                image::imageops::FilterType::CatmullRom,
+            );
+            let mut b340 = r340.as_mut().to_vec();
+            apply_sdf_rounded_corners(&mut b340, 340, 340, 14.0);
+
+            let mut r36 =
+                image::imageops::resize(img, 36, 36, image::imageops::FilterType::Triangle);
+            let mut b36 = r36.as_mut().to_vec();
+            apply_sdf_rounded_corners(&mut b36, 36, 36, 6.0);
+
+            let bd_rgba = build_cover_blur_rgba(img, palette, theme, 256, 192, 20.0, 0.42);
+            let bd_full_rgba = build_cover_blur_rgba(
+                img,
+                palette,
+                theme,
+                256,
+                192,
+                blur_level.sigma() * 1.35,
+                blur_level.brightness(),
+            );
+            let (orb_rgba, avg_lum) = build_orbital_blur_64_rgba(img, palette);
+
+            (
+                Some(b340),
+                Some(b36),
+                bd_rgba,
+                bd_full_rgba,
+                orb_rgba,
+                avg_lum,
+            )
+        } else {
+            let bd_rgba = build_backdrop_rgba(palette, theme, 256, 192);
+            let bd_full_rgba = bd_rgba.clone();
+            let orb_rgba = build_backdrop_rgba(palette, theme, 64, 64);
+            (None, None, bd_rgba, bd_full_rgba, orb_rgba, 0.18)
+        };
+
+    let glow_rgba = build_ambient_glow_rgba(palette, 256);
+
+    PreparedTrackAssets {
+        track_id,
+        art_340_rgba,
+        art_36_rgba,
+        glow_rgba,
+        backdrop_rgba,
+        backdrop_full_rgba,
+        orbital_64_rgba,
+        avg_luminance,
+        palette,
+        raw_cover: img_opt,
+    }
+}
+
 pub struct CoverArtBundle<'a> {
     pub track_id: u32,
     pub art_340: Option<Texture<'a>>,
@@ -109,79 +195,37 @@ impl<'a> CoverArtBundle<'a> {
         })
     }
 
-    pub fn load_for_track(
-        track_id: u32,
-        audio_path: &str,
-        theme: ThemeId,
-        blur_level: LyricsBlurLevel,
+    pub fn from_prepared(
+        prep: PreparedTrackAssets,
         creator: &'a TextureCreator<WindowContext>,
     ) -> Result<Self, String> {
-        let img_opt = extract_cover_image(Path::new(audio_path));
-        let palette = img_opt
-            .as_ref()
-            .map_or_else(Palette3::default, Palette3::from_rgba);
-
-        let (art_340, art_36, backdrop, backdrop_full, orbital_64, avg_luminance) =
-            if let Some(img) = &img_opt {
-                let mut r340 = image::imageops::resize(
-                    img,
-                    340,
-                    340,
-                    image::imageops::FilterType::CatmullRom,
-                );
-                let mut b340 = r340.as_mut().to_vec();
-                apply_sdf_rounded_corners(&mut b340, 340, 340, 14.0);
-                let t340 = rgba_to_texture(&b340, 340, 340, false, creator)?;
-
-                let mut r36 =
-                    image::imageops::resize(img, 36, 36, image::imageops::FilterType::Triangle);
-                let mut b36 = r36.as_mut().to_vec();
-                apply_sdf_rounded_corners(&mut b36, 36, 36, 6.0);
-                let t36 = rgba_to_texture(&b36, 36, 36, false, creator)?;
-
-                let bd_rgba = build_cover_blur_rgba(img, palette, theme, 256, 192, 20.0, 0.42);
-                let bd = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
-
-                let bd_full_rgba = build_cover_blur_rgba(
-                    img,
-                    palette,
-                    theme,
-                    256,
-                    192,
-                    blur_level.sigma() * 1.35,
-                    blur_level.brightness(),
-                );
-                let bd_full = rgba_to_texture(&bd_full_rgba, 256, 192, true, creator)?;
-
-                let (orb_rgba, avg_lum) = build_orbital_blur_64_rgba(img, palette);
-                let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
-                let orb_tex = rgba_to_texture(&orb_rgba, 64, 64, true, creator)?;
-
-                (Some(t340), Some(t36), bd, bd_full, orb_tex, avg_lum)
-            } else {
-                let bd_rgba = build_backdrop_rgba(palette, theme, 256, 192);
-                let bd = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
-                let bd_full = rgba_to_texture(&bd_rgba, 256, 192, true, creator)?;
-                let orb_rgba = build_backdrop_rgba(palette, theme, 64, 64);
-                let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
-                let orb_tex = rgba_to_texture(&orb_rgba, 64, 64, true, creator)?;
-                (None, None, bd, bd_full, orb_tex, 0.18)
-            };
-
-        let gl_rgba = build_ambient_glow_rgba(palette, 256);
-        let glow = rgba_to_texture(&gl_rgba, 256, 256, true, creator)?;
+        let art_340 = prep
+            .art_340_rgba
+            .as_deref()
+            .map(|b| rgba_to_texture(b, 340, 340, true, creator))
+            .transpose()?;
+        let art_36 = prep
+            .art_36_rgba
+            .as_deref()
+            .map(|b| rgba_to_texture(b, 36, 36, true, creator))
+            .transpose()?;
+        let backdrop = rgba_to_texture(&prep.backdrop_rgba, 256, 192, true, creator)?;
+        let backdrop_full = rgba_to_texture(&prep.backdrop_full_rgba, 256, 192, true, creator)?;
+        let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
+        let orbital_64 = rgba_to_texture(&prep.orbital_64_rgba, 64, 64, true, creator)?;
+        let glow = rgba_to_texture(&prep.glow_rgba, 256, 256, true, creator)?;
 
         Ok(Self {
-            track_id,
+            track_id: prep.track_id,
             art_340,
             art_36,
             glow,
             backdrop,
             backdrop_full,
             orbital_64,
-            avg_luminance,
-            palette,
-            raw_cover: img_opt,
+            avg_luminance: prep.avg_luminance,
+            palette: prep.palette,
+            raw_cover: prep.raw_cover,
         })
     }
 

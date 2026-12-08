@@ -112,7 +112,7 @@ impl<'a> FontEngine<'a> {
             .map_or(sz * 0.82, |m| m.ascent);
         let cap_h = font.metrics('H', sz).height as f32;
         let cap = if cap_h > 1.0 { cap_h } else { sz * 0.72 };
-        let pad_top = 4.0_f32;
+        let pad_top = 6.0_f32;
         let baseline = ascent + pad_top;
         baseline - cap * 0.5
     }
@@ -153,16 +153,7 @@ impl<'a> FontEngine<'a> {
         };
 
         if !self.cache.contains_key(&key) {
-            if self.lru_order.len() >= self.max_entries {
-                if let Some(oldest) = self.lru_order.first().cloned() {
-                    self.lru_order.remove(0);
-                    self.cache.remove(&oldest);
-                }
-            }
-            if let Ok(ct) = self.rasterize_line(face, f32::from(size_px), text) {
-                self.lru_order.push(key.clone());
-                self.cache.insert(key.clone(), ct);
-            }
+            let _ = self.ensure_cached(face, size_px, text);
         }
 
         if let Some(ct) = self.cache.get_mut(&key) {
@@ -173,54 +164,6 @@ impl<'a> FontEngine<'a> {
                 None,
                 Some(Rect::new(x, y, ct.width, ct.height)),
             );
-            return ct.width;
-        }
-        0
-    }
-
-    /// Draws a cached text line with scaling and vertical lift, preserving Vietnamese diacritics.
-    pub fn draw_text_scaled(
-        &mut self,
-        canvas: &mut Canvas<Window>,
-        face: FontFace,
-        size_px: u16,
-        text: &str,
-        x: i32,
-        y: i32,
-        scale: f32,
-        y_lift: i32,
-        color: sdl2::pixels::Color,
-    ) -> u32 {
-        if text.is_empty() {
-            return 0;
-        }
-        let key = TextCacheKey {
-            face,
-            size_px,
-            text: text.to_string(),
-        };
-
-        if !self.cache.contains_key(&key) {
-            if self.lru_order.len() >= self.max_entries {
-                if let Some(oldest) = self.lru_order.first().cloned() {
-                    self.lru_order.remove(0);
-                    self.cache.remove(&oldest);
-                }
-            }
-            if let Ok(ct) = self.rasterize_line(face, f32::from(size_px), text) {
-                self.lru_order.push(key.clone());
-                self.cache.insert(key.clone(), ct);
-            }
-        }
-
-        if let Some(ct) = self.cache.get_mut(&key) {
-            let sw = ((ct.width as f32) * scale).round().max(1.0) as u32;
-            let sh = ((ct.height as f32) * scale).round().max(1.0) as u32;
-            let dx = x - ((sw as i32 - ct.width as i32) / 2);
-            let dy = y + y_lift - ((sh as i32 - ct.height as i32) / 2);
-            ct.texture.set_color_mod(color.r, color.g, color.b);
-            ct.texture.set_alpha_mod(color.a);
-            let _ = canvas.copy(&ct.texture, None, Some(Rect::new(dx, dy, sw, sh)));
             return ct.width;
         }
         0
@@ -330,16 +273,7 @@ impl<'a> FontEngine<'a> {
         };
 
         if !self.cache.contains_key(&key) {
-            if self.lru_order.len() >= self.max_entries {
-                if let Some(oldest) = self.lru_order.first().cloned() {
-                    self.lru_order.remove(0);
-                    self.cache.remove(&oldest);
-                }
-            }
-            if let Ok(ct) = self.rasterize_line(face, f32::from(size_px), text) {
-                self.lru_order.push(key.clone());
-                self.cache.insert(key.clone(), ct);
-            }
+            let _ = self.ensure_cached(face, size_px, text);
         }
 
         let Some(ct) = self.cache.get_mut(&key) else {
@@ -382,9 +316,9 @@ impl<'a> FontEngine<'a> {
         let line_metrics = font.horizontal_line_metrics(size_px);
         let ascent = line_metrics.map_or(size_px * 0.82, |m| m.ascent);
         let descent = line_metrics.map_or(-size_px * 0.24, |m| m.descent);
-        // Reserve 4px above ascent for tall uppercase Vietnamese diacritics (e.g. Ắ, Ầ, Ể)
-        let pad_top = 4.0_f32;
-        let line_h = (ascent - descent + 7.0).ceil().max(size_px.ceil() + 6.0) as u32;
+        // Reserve 6px above ascent for tall uppercase Vietnamese diacritics (e.g. Ắ, Ầ, Ể)
+        let pad_top = 6.0_f32;
+        let line_h = (ascent - descent + 11.0).ceil().max(size_px.ceil() + 8.0) as u32;
         let baseline = ascent + pad_top;
 
         let mut glyphs = Vec::with_capacity(text.chars().count());
@@ -424,15 +358,15 @@ impl<'a> FontEngine<'a> {
         let gamma = if size_px <= 18.0 { 0.80_f32 } else { 0.88_f32 };
 
         for (metrics, bitmap, gx, gy) in glyphs {
-            let base_dx = (gx + left_shift).round() as i32;
-            let base_dy = gy.round() as i32;
+            let origin_x = (gx + left_shift).round() as i32;
+            let origin_y = gy.round() as i32;
             for row in 0..metrics.height {
-                let dy = base_dy + row as i32;
+                let dy = origin_y + row as i32;
                 if dy < 0 || dy >= line_h as i32 {
                     continue;
                 }
                 for col in 0..metrics.width {
-                    let dx = base_dx + col as i32;
+                    let dx = origin_x + col as i32;
                     if dx < 0 || dx >= width as i32 {
                         continue;
                     }
@@ -451,8 +385,8 @@ impl<'a> FontEngine<'a> {
             }
         }
 
-        // Ensure crisp 1:1 nearest filtering for exact-size glyph textures
-        let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "0");
+        // Linear filtering prevents jagged pixel aliasing on scaled lyrics and UI animations
+        let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
         let mut tex = self
             .creator
             .create_texture_streaming(PixelFormatEnum::ABGR8888, width, line_h)
@@ -466,5 +400,34 @@ impl<'a> FontEngine<'a> {
             width,
             height: line_h,
         })
+    }
+
+    /// Pre-rasterize a line into the LRU texture cache if not already present.
+    /// Returns `true` when a new texture was rasterized (cache miss).
+    pub fn ensure_cached(&mut self, face: FontFace, size_px: u16, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let key = TextCacheKey {
+            face,
+            size_px,
+            text: text.to_string(),
+        };
+        if self.cache.contains_key(&key) {
+            return false;
+        }
+        if self.lru_order.len() >= self.max_entries {
+            if let Some(oldest) = self.lru_order.first().cloned() {
+                self.lru_order.remove(0);
+                self.cache.remove(&oldest);
+            }
+        }
+        if let Ok(ct) = self.rasterize_line(face, f32::from(size_px), text) {
+            self.lru_order.push(key.clone());
+            self.cache.insert(key, ct);
+            true
+        } else {
+            false
+        }
     }
 }

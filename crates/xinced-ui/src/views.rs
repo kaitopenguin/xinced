@@ -30,15 +30,6 @@ impl VisualizerStyle {
     }
 
     #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Bars => 0,
-            Self::Wave => 1,
-            Self::Radial => 2,
-        }
-    }
-
-    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Bars => "Spectrum Bars",

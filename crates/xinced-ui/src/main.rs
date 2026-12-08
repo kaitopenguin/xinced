@@ -1,3 +1,4 @@
+mod asset_worker;
 mod assets;
 #[cfg(windows)]
 mod emulator_panel;
@@ -173,6 +174,209 @@ fn main() {
         }
     };
 
+    if let Some(shot_dir) = std::env::args()
+        .skip_while(|a| a != "--screenshot-demo")
+        .nth(1)
+    {
+        let out_dir = PathBuf::from(shot_dir);
+        let _ = std::fs::create_dir_all(&out_dir);
+        let mut demo_app = AppState::new(empty_cover);
+        demo_app.screen = ui::Screen::NowPlaying;
+        demo_app.np_mode = ui::NowPlayingMode::SplitView;
+        demo_app.theme = ThemeId::Violet;
+
+        // Build crisp synthetic 340x340 album artwork off-thread-style in memory
+        let mut img_rgba = image::RgbaImage::new(340, 340);
+        for (px_x, px_y, pixel) in img_rgba.enumerate_pixels_mut() {
+            let nx = px_x as f32 / 340.0;
+            let ny = px_y as f32 / 340.0;
+            let dx = nx - 0.5;
+            let dy = ny - 0.5;
+            let rad = (dx * dx + dy * dy).sqrt();
+            let ring = (1.0 - ((rad - 0.28).abs() * 18.0).clamp(0.0, 1.0)).powi(2);
+            let glow_core = (1.0 - (rad * 2.1).clamp(0.0, 1.0)).powi(2);
+            let r = (24.0 + (1.0 - nx) * 145.0 + ny * 65.0 + ring * 70.0 + glow_core * 80.0).clamp(0.0, 255.0) as u8;
+            let g = (20.0 + nx * 82.0 + (1.0 - ny) * 95.0 + ring * 55.0 + glow_core * 40.0).clamp(0.0, 255.0) as u8;
+            let b = (64.0 + nx * 155.0 + ny * 72.0 + ring * 95.0 + glow_core * 95.0).clamp(0.0, 255.0) as u8;
+            *pixel = image::Rgba([r, g, b, 255]);
+        }
+        let palette = theme::Palette3::from_rgba(&img_rgba);
+        let mut art340_buf = img_rgba.as_raw().clone();
+        theme::apply_sdf_rounded_corners(&mut art340_buf, 340, 340, 14.0);
+        let mut art36_raw = image::imageops::resize(&img_rgba, 36, 36, image::imageops::FilterType::Triangle).into_raw();
+        theme::apply_sdf_rounded_corners(&mut art36_raw, 36, 36, 6.0);
+        let bd_rgba = theme::build_cover_blur_rgba(&img_rgba, palette, demo_app.theme, 256, 192, 20.0, 0.42);
+        let bd_full_rgba = theme::build_cover_blur_rgba(
+            &img_rgba,
+            palette,
+            demo_app.theme,
+            256,
+            192,
+            demo_app.lyrics_blur.sigma() * 1.35,
+            demo_app.lyrics_blur.brightness(),
+        );
+        let (orb_rgba, avg_lum) = theme::build_orbital_blur_64_rgba(&img_rgba, palette);
+        let gl_rgba = theme::build_ambient_glow_rgba(palette, 256);
+
+        if let (Ok(t340), Ok(t36), Ok(bd), Ok(bd_full), Ok(orb), Ok(gl)) = (
+            assets::rgba_to_texture(&art340_buf, 340, 340, true, &creator),
+            assets::rgba_to_texture(&art36_raw, 36, 36, true, &creator),
+            assets::rgba_to_texture(&bd_rgba, 256, 192, true, &creator),
+            assets::rgba_to_texture(&bd_full_rgba, 256, 192, true, &creator),
+            assets::rgba_to_texture(&orb_rgba, 64, 64, true, &creator),
+            assets::rgba_to_texture(&gl_rgba, 256, 256, true, &creator),
+        ) {
+            demo_app.cover = CoverArtBundle {
+                track_id: 1,
+                art_340: Some(t340),
+                art_36: Some(t36),
+                glow: gl,
+                backdrop: bd,
+                backdrop_full: bd_full,
+                orbital_64: orb,
+                avg_luminance: avg_lum,
+                palette,
+                raw_cover: Some(img_rgba),
+            };
+        }
+
+        demo_app.tracks = vec![xinced_proto::TrackMeta {
+            id: 1,
+            path: "/mnt/SDCARD/Music/Midnight_Signal.flac".to_string(),
+            title: "Midnight Signal (Ánh Đêm Vô Tận)".to_string(),
+            display_artist: "Kaito · Hi-Res Studio Session".to_string(),
+            artists: vec!["Kaito".to_string()],
+            album: "Brick Pro Audiophile Sessions".to_string(),
+            album_artist: "Kaito".to_string(),
+            year: Some(2026),
+            disc_number: 1,
+            track_number: 1,
+            duration_ms: 238_000,
+            sample_rate: 96_000,
+            bit_depth: 24,
+            codec: "FLAC".to_string(),
+            is_hires: true,
+            replaygain_track_db: None,
+            replaygain_album_db: None,
+            play_count: 18,
+            added_ts: 1_760_000_000,
+            last_played_ts: 1_760_000_000,
+            is_favorite: true,
+        }];
+        demo_app.lyrics = lyrics::ParsedLyrics {
+            lines: vec![
+                lyrics::LyricLine {
+                    start_ms: 14_000,
+                    end_ms: 20_500,
+                    text: "Beneath the city lights, every frequency aligns".to_string(),
+                    words: Vec::new(),
+                    is_backing: false,
+                    is_interlude: false,
+                },
+                lyrics::LyricLine {
+                    start_ms: 21_000,
+                    end_ms: 27_500,
+                    text: "Đêm trôi thật êm qua từng thanh âm trong trẻo".to_string(),
+                    words: vec![
+                        lyrics::LyricWord { text: "Đêm ".to_string(), start_ms: 21_000, end_ms: 21_800 },
+                        lyrics::LyricWord { text: "trôi ".to_string(), start_ms: 21_800, end_ms: 22_500 },
+                        lyrics::LyricWord { text: "thật ".to_string(), start_ms: 22_500, end_ms: 23_200 },
+                        lyrics::LyricWord { text: "êm ".to_string(), start_ms: 23_200, end_ms: 24_200 },
+                        lyrics::LyricWord { text: "qua ".to_string(), start_ms: 24_200, end_ms: 24_900 },
+                        lyrics::LyricWord { text: "từng ".to_string(), start_ms: 24_900, end_ms: 25_600 },
+                        lyrics::LyricWord { text: "thanh ".to_string(), start_ms: 25_600, end_ms: 26_400 },
+                        lyrics::LyricWord { text: "âm ".to_string(), start_ms: 26_400, end_ms: 27_000 },
+                        lyrics::LyricWord { text: "trong trẻo".to_string(), start_ms: 27_000, end_ms: 27_500 },
+                    ],
+                    is_backing: false,
+                    is_interlude: false,
+                },
+                lyrics::LyricLine {
+                    start_ms: 27_800,
+                    end_ms: 33_500,
+                    text: "Pure bit-perfect signal floating through midnight air".to_string(),
+                    words: Vec::new(),
+                    is_backing: false,
+                    is_interlude: false,
+                },
+                lyrics::LyricLine {
+                    start_ms: 34_000,
+                    end_ms: 40_000,
+                    text: "(nhẹ nhàng vang mãi trong không gian yên tĩnh)".to_string(),
+                    words: Vec::new(),
+                    is_backing: true,
+                    is_interlude: false,
+                },
+            ],
+        };
+        demo_app.loaded_lyrics_track = 1;
+        demo_app.requested_assets_track = 1;
+        demo_app.sync_daemon_state(xinced_proto::DaemonState {
+            is_playing: true,
+            current_track_id: Some(1),
+            queue_len: 1,
+            position_ms: 24_350,
+            duration_ms: 238_000,
+            sample_rate: 96_000,
+            active_sample_rate: 96_000,
+            bit_depth: 24,
+            codec_name: "FLAC".to_string(),
+            active_dac_name: "CX31993 USB-C DAC".to_string(),
+            cx31993_detected: true,
+            volume: 0.85,
+            preamp_db: 3.0,
+            peak_output_dbfs: -2.4,
+            bit_perfect: true,
+            signal_path: xinced_proto::SignalPathInfo {
+                source_desc: "24-bit / 96.0 kHz FLAC".to_string(),
+                dsp_desc: "Preamp +3.0 dB · Safe Limiter".to_string(),
+                output_desc: "ALSA USB hw:1,0 (CX31993)".to_string(),
+                is_bit_perfect: true,
+                is_dsd_dop: false,
+            },
+            ..xinced_proto::DaemonState::default()
+        });
+        demo_app.daemon.is_playing = false;
+
+        let save_demo = |name: &str, c: &mut sdl2::render::Canvas<sdl2::video::Window>| {
+            if let Ok(px) = c.read_pixels(
+                sdl2::rect::Rect::new(0, 0, WIN_W as u32, WIN_H as u32),
+                sdl2::pixels::PixelFormatEnum::ABGR8888,
+            ) {
+                if let Some(img) = image::RgbaImage::from_raw(WIN_W as u32, WIN_H as u32, px) {
+                    let _ = img.save(out_dir.join(name));
+                }
+            }
+            c.present();
+        };
+
+        // 1. Liner Editorial Split View
+        demo_app.np_mode = ui::NowPlayingMode::SplitView;
+        for _ in 0..8 {
+            let _ = demo_app.update_animations(0.032, &creator, &mut fonts);
+        }
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("split_view_liner.png", &mut canvas);
+
+        // 2. Fullscreen Spicy Lyrics
+        demo_app.np_mode = ui::NowPlayingMode::FullscreenLyrics;
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("fullscreen_spicy_lyrics.png", &mut canvas);
+
+        // 3. Walkman Cassette Mode
+        demo_app.np_mode = ui::NowPlayingMode::Cassette;
+        demo_app.cassette_angle = 0.65;
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("walkman_cassette.png", &mut canvas);
+
+        // 4. Audiophile Audio & DAC Settings (Output Preamp + Live Peak dBFS)
+        demo_app.np_mode = ui::NowPlayingMode::SplitView;
+        demo_app.overlay = ui::OverlayModal::Settings { tab: 0, row: 7 };
+        demo_app.render(&mut canvas, &mut fonts, &mut icons);
+        save_demo("audiophile_dsp_settings.png", &mut canvas);
+        return;
+    }
+
     let mut ipc = IpcClient::new();
     if let Err(e) = ipc.ensure_connected_or_spawn() {
         eprintln!("[xinced-ui] daemon connection warning: {e}");
@@ -216,7 +420,7 @@ fn main() {
             c.present();
         };
 
-        let _ = app.update_animations(0.016, &creator, &fonts);
+        let _ = app.update_animations(0.016, &creator, &mut fonts);
         app.render(&mut canvas, &mut fonts, &mut icons);
         save_shot("library.png", &mut canvas, &mut fonts);
 
@@ -229,12 +433,18 @@ fn main() {
             if let Ok(st) = ipc.get_state() {
                 app.sync_daemon_state(st);
             }
-            let _ = app.update_animations(0.016, &creator, &fonts);
+            for _ in 0..40 {
+                let anim = app.update_animations(0.016, &creator, &mut fonts);
+                if app.cover.track_id != 0 && app.loaded_lyrics_track != 0 && !anim {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
             app.render(&mut canvas, &mut fonts, &mut icons);
             save_shot("now_playing.png", &mut canvas, &mut fonts);
 
             app.handle_action(ActionEvent::Y, &mut ipc);
-            let _ = app.update_animations(0.016, &creator, &fonts);
+            let _ = app.update_animations(0.016, &creator, &mut fonts);
             app.render(&mut canvas, &mut fonts, &mut icons);
             save_shot("lyrics.png", &mut canvas, &mut fonts);
 
@@ -242,7 +452,7 @@ fn main() {
         }
 
         app.overlay = ui::OverlayModal::Settings { tab: 0, row: 0 };
-        let _ = app.update_animations(0.016, &creator, &fonts);
+        let _ = app.update_animations(0.016, &creator, &mut fonts);
         app.render(&mut canvas, &mut fonts, &mut icons);
         save_shot("settings.png", &mut canvas, &mut fonts);
         let _ = ipc.request(&xinced_proto::ClientRequest::Pause);
@@ -358,6 +568,7 @@ fn main() {
                     let prev_len = app.tracks.len();
                     app.tracks = lib;
                     app.loaded_lyrics_track = 0;
+                    app.requested_assets_track = 0;
                     app.rebuild_rows();
                     last_library_rev = st.library_rev;
                     if app.tracks.len() != prev_len && !app.tracks.is_empty() {
@@ -368,7 +579,7 @@ fn main() {
             app.sync_daemon_state(st);
         }
 
-        let animating = app.update_animations(dt, &creator, &fonts);
+        let animating = app.update_animations(dt, &creator, &mut fonts);
         app.render(&mut canvas, &mut fonts, &mut icons);
         #[cfg(windows)]
         emulator_panel::render_panel(

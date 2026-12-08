@@ -18,6 +18,7 @@ pub struct LyricLine {
     pub text: String,
     pub words: Vec<LyricWord>,
     pub is_backing: bool,
+    #[allow(dead_code)]
     pub is_interlude: bool,
 }
 
@@ -39,10 +40,6 @@ impl ParsedLyrics {
             Some(idx - 1)
         }
     }
-}
-
-pub fn load_lyrics_for_track(audio_path: &str) -> Result<ParsedLyrics, LyricsError> {
-    load_lyrics_for_track_meta(audio_path, None, None)
 }
 
 pub fn load_lyrics_for_track_meta(
@@ -476,16 +473,16 @@ fn parse_ttml_spans(body: &str) -> Vec<LyricWord> {
 }
 
 fn extract_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let pat_dq = format!("{name}=\"");
-    if let Some(idx) = tag.find(&pat_dq) {
-        let start = idx + pat_dq.len();
+    let double_quote_pat = format!("{name}=\"");
+    if let Some(idx) = tag.find(&double_quote_pat) {
+        let start = idx + double_quote_pat.len();
         if let Some(end) = tag.get(start..).and_then(|s| s.find('"')) {
             return tag.get(start..start + end);
         }
     }
-    let pat_sq = format!("{name}='");
-    if let Some(idx) = tag.find(&pat_sq) {
-        let start = idx + pat_sq.len();
+    let single_quote_pat = format!("{name}='");
+    if let Some(idx) = tag.find(&single_quote_pat) {
+        let start = idx + single_quote_pat.len();
         if let Some(end) = tag.get(start..).and_then(|s| s.find('\'')) {
             return tag.get(start..start + end);
         }

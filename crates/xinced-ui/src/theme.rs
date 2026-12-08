@@ -4,7 +4,6 @@ use sdl2::rect::Rect;
 use sdl2::render::Canvas;
 use sdl2::video::Window;
 
-pub const BG_BASE: Color = Color::RGB(14, 15, 18); // #0E0F12
 pub const BG_ELEVATED: Color = Color::RGB(22, 24, 29); // #16181D
 pub const BG_CARD: Color = Color::RGB(30, 32, 40); // #1E2028
 pub const TEXT_PRIMARY: Color = Color::RGB(248, 250, 252); // #F8FAFC
@@ -13,8 +12,6 @@ pub const TEXT_DIM: Color = Color::RGBA(255, 255, 255, 72);
 pub const ACCENT_PURPLE: Color = Color::RGB(140, 122, 245); // Liner signature accent
 pub const ACCENT_CYAN: Color = Color::RGB(56, 189, 248); // #38BDF8
 pub const ACCENT_AMBER: Color = Color::RGB(217, 119, 6); // #D97706 Hi-Res Metal cassette
-pub const PILL_BG: Color = Color::RGBA(255, 255, 255, 18); // 0.07
-pub const TRACK_BG: Color = Color::RGBA(255, 255, 255, 36); // 0.14
 
 use crate::themes_registry::{find_theme_index, ThemeDef, THEMES};
 
@@ -38,11 +35,12 @@ impl Default for ThemeId {
 }
 
 impl ThemeId {
+    #[allow(non_upper_case_globals)]
     pub const Violet: Self = Self(0);
+    #[allow(non_upper_case_globals)]
     pub const DarkAmoled: Self = Self(3);
+    #[allow(non_upper_case_globals)]
     pub const FrutigerAero: Self = Self(4);
-    pub const Aurora: Self = Self(46);
-    pub const Retro: Self = Self(8);
     pub const ALL: [Self; 51] = make_all_theme_ids();
 
     #[must_use]
@@ -226,14 +224,6 @@ impl Default for Palette3 {
 }
 
 impl Palette3 {
-    pub fn lerp_toward(&mut self, target: Self, t: f32) {
-        for i in 0..3 {
-            self.dark_muted[i] += (target.dark_muted[i] - self.dark_muted[i]) * t;
-            self.deep_vibrant[i] += (target.deep_vibrant[i] - self.deep_vibrant[i]) * t;
-            self.shadow_tone[i] += (target.shadow_tone[i] - self.shadow_tone[i]) * t;
-        }
-    }
-
     /// Extract 3 low-saturation editorial tones from an image via 16x16 downscale.
     #[must_use]
     pub fn from_rgba(img: &RgbaImage) -> Self {
@@ -325,6 +315,7 @@ fn bayer_dither(x: u32, y: u32) -> f32 {
 
 /// Build an organic 256x192 mesh gradient RGBA buffer from Palette3 + ThemeId.
 #[must_use]
+#[allow(clippy::many_single_char_names)]
 pub fn build_backdrop_rgba(p: Palette3, theme: ThemeId, w: u32, h: u32) -> Vec<u8> {
     let tc = theme.colors();
     let tint = tc.backdrop_tint;
@@ -380,6 +371,7 @@ pub fn build_backdrop_rgba(p: Palette3, theme: ThemeId, w: u32, h: u32) -> Vec<u
 /// Build a true Gaussian-blurred cover-art backdrop (Liner / Apple Music style)
 /// with theme tint, Bayer dithering (zero gradient banding), and vignette.
 #[must_use]
+#[allow(clippy::many_single_char_names)]
 pub fn build_cover_blur_rgba(
     img: &RgbaImage,
     p: Palette3,
@@ -436,6 +428,7 @@ pub fn build_cover_blur_rgba(
 
 /// 3-pass separable StackBlur/box blur on a 64x64 RGBA buffer (zero per-frame CPU cost).
 #[must_use]
+#[allow(clippy::many_single_char_names)]
 pub fn build_orbital_blur_64_rgba(img: &RgbaImage, p: Palette3) -> (Vec<u8>, f32) {
     const SZ: usize = 64;
     let small = image::imageops::resize(img, SZ as u32, SZ as u32, image::imageops::FilterType::Triangle);
@@ -518,6 +511,7 @@ pub fn build_orbital_blur_64_rgba(img: &RgbaImage, p: Palette3) -> (Vec<u8>, f32
 }
 
 /// Anti-aliased rounded rectangle with zero overlapping seams and smooth SDF corner coverage.
+#[allow(clippy::many_single_char_names)]
 pub fn fill_rounded_rect_aa(
     canvas: &mut Canvas<Window>,
     x: i32,
@@ -577,6 +571,7 @@ pub fn fill_rounded_rect_aa(
 }
 
 /// Crisp 1px rounded rectangle border highlight (Liner / Frutiger Aero glass edge).
+#[allow(clippy::many_single_char_names)]
 pub fn draw_rounded_border(
     canvas: &mut Canvas<Window>,
     x: i32,

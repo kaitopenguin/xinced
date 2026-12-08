@@ -41,23 +41,6 @@ const SEPARATORS: &[&str] = &[
 ];
 
 #[must_use]
-pub fn default_music_dir() -> PathBuf {
-    discover_music_dirs()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| {
-            #[cfg(unix)]
-            {
-                PathBuf::from("/mnt/SDCARD/Music")
-            }
-            #[cfg(windows)]
-            {
-                PathBuf::from("./music")
-            }
-        })
-}
-
-#[must_use]
 pub fn discover_music_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -305,13 +288,6 @@ fn is_hidden_entry(entry: &DirEntry) -> bool {
 pub fn scan_all_music_dirs(existing: &[TrackMeta]) -> Result<Vec<TrackMeta>, LibraryError> {
     let roots = discover_music_dirs();
     scan_music_dirs(&roots, existing)
-}
-
-pub fn scan_music_dir(
-    music_dir: &Path,
-    existing: &[TrackMeta],
-) -> Result<Vec<TrackMeta>, LibraryError> {
-    scan_music_dirs(&[music_dir.to_path_buf()], existing)
 }
 
 pub fn scan_music_dirs(
@@ -665,12 +641,14 @@ mod tests {
         let _ = fs::write(&track, b"");
         let _ = fs::write(&junk, b"junk");
 
-        let scanned = scan_music_dir(&base, &[]).unwrap_or_default();
+        let scanned = scan_music_dirs(std::slice::from_ref(&base), &[]).unwrap_or_default();
         assert_eq!(scanned.len(), 1);
-        assert_eq!(scanned[0].album, "Great Album");
-        assert_eq!(scanned[0].display_artist, "Artist Name");
-        assert_eq!(scanned[0].disc_number, 2);
-        assert_eq!(scanned[0].track_number, 3);
+        if let Some(first) = scanned.first() {
+            assert_eq!(first.album, "Great Album");
+            assert_eq!(first.display_artist, "Artist Name");
+            assert_eq!(first.disc_number, 2);
+            assert_eq!(first.track_number, 3);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
