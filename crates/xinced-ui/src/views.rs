@@ -308,18 +308,15 @@ pub fn render_theatre_view(
         let prev_wrapped = active
             .checked_sub(1)
             .and_then(|i| lyrics.lines.get(i))
-            .map(|l| wrap_text_to_width(fonts, FontFace::InterSemiBold, 24, &l.text, RIGHT_W))
-            .unwrap_or_default();
+            .map_or_default(|l| wrap_text_to_width(fonts, FontFace::InterSemiBold, 24, &l.text, RIGHT_W));
         let cur_wrapped = lyrics
             .lines
             .get(active)
-            .map(|l| wrap_text_to_width(fonts, FontFace::InterBold, 36, &l.text, RIGHT_W))
-            .unwrap_or_default();
+            .map_or_default(|l| wrap_text_to_width(fonts, FontFace::InterBold, 36, &l.text, RIGHT_W));
         let next_wrapped = lyrics
             .lines
             .get(active + 1)
-            .map(|l| wrap_text_to_width(fonts, FontFace::InterSemiBold, 24, &l.text, RIGHT_W))
-            .unwrap_or_default();
+            .map_or_default(|l| wrap_text_to_width(fonts, FontFace::InterSemiBold, 24, &l.text, RIGHT_W));
 
         let prev_lh = 32_i32;
         let cur_lh = 46_i32;
@@ -567,9 +564,9 @@ pub fn render_visualizer_studio<'a>(
 }
 
 /// 5. Dual Analog VU Meter: mechanical L/R needles, dBFS arc, and PEAK LEDs.
-pub fn render_dual_vu_meter<'a>(
+pub fn render_dual_vu_meter(
     canvas: &mut Canvas<Window>,
-    fonts: &mut FontEngine<'a>,
+    fonts: &mut FontEngine<'_>,
     tr: &TrackMeta,
     daemon: &DaemonState,
     vu: VuBallistics,

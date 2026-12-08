@@ -44,10 +44,7 @@ pub fn spawn_ipc_server(cmd_tx: Sender<IpcCommand>) -> Result<(), IpcError> {
 }
 
 fn handle_client<S: Read + Write>(mut stream: S, cmd_tx: Sender<IpcCommand>) {
-    loop {
-        let Ok(req) = read_frame::<_, ClientRequest>(&mut stream) else {
-            break;
-        };
+    while let Ok(req) = read_frame::<_, ClientRequest>(&mut stream) {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         if cmd_tx
             .send(IpcCommand {

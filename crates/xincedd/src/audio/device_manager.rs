@@ -216,8 +216,7 @@ pub fn detect_usb_host_active() -> bool {
     #[cfg(target_os = "linux")]
     {
         fs::read_to_string("/sys/devices/platform/soc/usbc0/otg_role")
-            .map(|s| s.trim() == "usb_host")
-            .unwrap_or(false)
+            .is_ok_and(|s| s.trim() == "usb_host")
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -520,7 +519,7 @@ pub fn probe_dac_info() -> DacProbeInfo {
                         info.cx31993_detected =
                             lower.contains("cx31993") || lower.contains("conexant");
                         info.usb_card_name = Some(name.clone());
-                        info.active_name = name.clone();
+                        info.active_name.clone_from(&name);
                         info.device_id = format!("win_usb:{}", lower.replace(' ', "_"));
                         info.kind = DeviceKind::UsbDac {
                             vid: None,

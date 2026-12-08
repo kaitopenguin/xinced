@@ -9,11 +9,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2-blueviolet.svg" alt="Version 0.2" />
+  <a href="https://github.com/kaitopenguin/xinced/actions/workflows/ci-release.yml"><img src="https://github.com/kaitopenguin/xinced/actions/workflows/ci-release.yml/badge.svg" alt="Build Status" /></a>
+  <a href="https://github.com/kaitopenguin/xinced/releases/latest"><img src="https://img.shields.io/github/v/release/kaitopenguin/xinced?label=latest%20release&color=blueviolet" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-red.svg" alt="PolyForm Noncommercial 1.0.0" /></a>
+  <img src="https://img.shields.io/badge/target-TrimUI%20Brick%20Pro%20%7C%20ARM64-blue.svg" alt="TrimUI Brick Pro | ARM64" />
   <img src="https://img.shields.io/badge/rust-2021-orange.svg" alt="Rust 2021" />
-  <img src="https://img.shields.io/badge/target-aarch64--linux--gnu-blue.svg" alt="ARM64 Linux" />
-  <img src="https://img.shields.io/badge/device-TrimUI%20Brick%20Pro-blueviolet.svg" alt="TrimUI Brick Pro" />
-  <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-red.svg" alt="PolyForm Noncommercial 1.0.0" />
 </p>
 
 ---
@@ -128,3 +128,17 @@ cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28 --workspace
 - **Personal & Non-Commercial Use:** Individual users are free to download, use, modify, and build Xinced from source for their own **TrimUI Brick Pro** or personal devices.
 - **No Commercial Redistribution:** Selling this software, bundling it with paid ads, or pre-installing it on commercial SD card packs or retail handheld consoles for profit is strictly prohibited without a written commercial license from the author (**Lâm Hải Thắng**).
 - **Third-Party Open-Source Libraries:** Open-source Rust dependencies and fonts are credited in [THIRD_PARTY_NOTICES.txt](dist/Xinced/THIRD_PARTY_NOTICES.txt).
+
+---
+
+## Contributing &amp; Credits
+
+We warmly welcome bug reports, firmware/USB-C DAC test logs (**StockOS**, **CrossMix OS**, **NextUI**, **SpruceOS**), new UI themes, lyrics parser improvements, and Pull Requests from the handheld audio community! You can build and test everything directly on Windows or Linux PC without needing a physical console.
+
+- Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for Quick Start PC simulator setup, the TrimUI keymap, ARM64 cross-compilation instructions, and our **7 Golden Rules**.
+- Found a glitch or want to suggest a feature / test a new USB DAC chip? Open a structured report on **[GitHub Issues](https://github.com/kaitopenguin/xinced/issues)**.
+
+### Contributors &amp; Credits
+Every developer whose Pull Request is merged is credited here and inside the in-app **About** screen:
+- **Lâm Hải Thắng** ([@kaitopenguin](https://github.com/kaitopenguin)) — Creator, Core Audio Engine &amp; UI Architecture
+- *Community contributors welcome — submit a PR via [CONTRIBUTING.md](CONTRIBUTING.md)!*

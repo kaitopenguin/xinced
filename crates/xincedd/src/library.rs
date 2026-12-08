@@ -456,7 +456,7 @@ fn parse_disc_folder_name(name: &str) -> Option<u32> {
         .strip_prefix("disc")
         .or_else(|| lower.strip_prefix("disk"))
         .or_else(|| lower.strip_prefix("cd"))?;
-    let trimmed = rest.trim_start_matches(|c: char| c == ' ' || c == '-' || c == '_');
+    let trimmed = rest.trim_start_matches([' ', '-', '_']);
     trimmed.parse::<u32>().ok().filter(|&d| (1..=99).contains(&d))
 }
 
@@ -570,7 +570,7 @@ fn read_track_metadata(
             duration_ms = dur_ms;
             bit_depth = 1;
         }
-    } else if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+    } else if let Ok(tagged) = Probe::open(path).and_then(lofty::probe::Probe::read) {
         let props = tagged.properties();
         duration_ms = props.duration().as_millis() as u64;
         if let Some(sr) = props.sample_rate() {
@@ -681,7 +681,7 @@ fn read_track_metadata(
             prev.map_or(0, |p| p.added_ts)
         },
         last_played_ts: prev.map_or(0, |p| p.last_played_ts),
-        is_favorite: prev.map_or(false, |p| p.is_favorite),
+        is_favorite: prev.is_some_and(|p| p.is_favorite),
     }
 }
 
@@ -701,7 +701,7 @@ fn probe_dsd_header_meta(path: &Path, ext_lower: &str) -> Option<(u32, u64)> {
         }
     } else if ext_lower == "dff" && n >= 16 && hdr.get(0..4) == Some(b"FRM8") {
         let sr = 2_822_400_u32;
-        let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let file_len = fs::metadata(path).map_or(0, |m| m.len());
         let dur_ms = (file_len.saturating_mul(4000)) / u64::from(sr);
         return Some((sr, dur_ms));
     }

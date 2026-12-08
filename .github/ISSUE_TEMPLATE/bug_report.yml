@@ -1,0 +1,73 @@
+name: Bug Report
+description: Report a playback glitch, UI layout issue, USB DAC compatibility bug, or crash on TrimUI Brick Pro / Windows Simulator.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in your device firmware and audio setup so maintainers can reproduce it quickly.
+  - type: dropdown
+    id: firmware
+    attributes:
+      label: TrimUI Brick Pro Firmware / Environment
+      description: Which OS/CFW or desktop environment are you running Xinced on?
+      options:
+        - StockOS (TrimUI Official)
+        - CrossMix OS
+        - NextUI
+        - SpruceOS
+        - Windows PC Simulator
+        - Linux Desktop
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: audio_output
+    attributes:
+      label: Audio Output Device
+      description: Where was audio routed when the issue occurred?
+      options:
+        - Internal Speaker
+        - 3.5mm Headphone Jack
+        - USB-C DAC (CX31993)
+        - Other External USB-C DAC (specify chip/model below)
+    validations:
+      required: true
+  - type: input
+    id: dac_model
+    attributes:
+      label: USB DAC Model / Chipset (if applicable)
+      placeholder: "e.g., CX31993 + MAX97220, ALC5686, Apple USB-C Dongle"
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Xinced Version / Tag
+      placeholder: "e.g., v0.2 or commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly (audio stall, missing lyrics, UI overlap, ALSA error, etc.).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open track (FLAC 24-bit/96kHz, MP3 VBR, etc.)
+        2. Press L2 / D-Pad Right to seek
+        3. Observe behavior...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots (optional)
+      description: Attach relevant lines from xinced.log or screenshots if available.
+      render: shell

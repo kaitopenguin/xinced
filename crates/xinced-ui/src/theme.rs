@@ -23,6 +23,7 @@ pub const ACCENT_AMBER: Color = Color::RGB(217, 119, 6); // #D97706 Hi-Res Metal
 use crate::themes_registry::{find_theme_index, ThemeDef, THEMES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub struct ThemeId(pub usize);
 
 const fn make_all_theme_ids() -> [ThemeId; 51] {
@@ -35,11 +36,6 @@ const fn make_all_theme_ids() -> [ThemeId; 51] {
     arr
 }
 
-impl Default for ThemeId {
-    fn default() -> Self {
-        Self(0)
-    }
-}
 
 impl ThemeId {
     #[allow(non_upper_case_globals)]

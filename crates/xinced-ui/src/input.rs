@@ -144,7 +144,7 @@ impl InputHandler {
 
     pub fn rumble_light(&mut self) {
         if let Some(h) = self.haptic.as_mut() {
-            let _ = h.rumble_play(0.25, 12);
+            let () = h.rumble_play(0.25, 12);
         }
     }
 
@@ -168,7 +168,7 @@ impl InputHandler {
                     self.last_raw_diag = format!("Key {:?} -> {}", kc, act.label());
                     self.press(act, out);
                 } else {
-                    self.last_raw_diag = format!("Key {:?} (unmapped)", kc);
+                    self.last_raw_diag = format!("Key {kc:?} (unmapped)");
                 }
             }
             Event::KeyUp {
@@ -198,7 +198,7 @@ impl InputHandler {
                     self.last_raw_diag = format!("JoyBtn {} -> {}", button_idx, act.label());
                     self.press(act, out);
                 } else {
-                    self.last_raw_diag = format!("JoyBtn {} (unmapped)", button_idx);
+                    self.last_raw_diag = format!("JoyBtn {button_idx} (unmapped)");
                 }
             }
             Event::JoyButtonUp { button_idx, .. } => {
@@ -224,7 +224,7 @@ impl InputHandler {
                     HatState::Right | HatState::RightUp | HatState::RightDown
                 );
                 if up || down || left || right {
-                    self.last_raw_diag = format!("JoyHat {} {:?} -> D-Pad", hat_idx, state);
+                    self.last_raw_diag = format!("JoyHat {hat_idx} {state:?} -> D-Pad");
                 }
                 self.set_hat(ActionEvent::Up, up, out);
                 self.set_hat(ActionEvent::Down, down, out);
@@ -371,14 +371,11 @@ impl InputHandler {
                 return;
             }
         }
-        if !self.held.contains_key(&act) {
-            self.held.insert(
-                act,
-                RepeatState {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.held.entry(act) {
+            e.insert(RepeatState {
                     pressed_at: now,
                     last_fired: now,
-                },
-            );
+                });
             self.rumble_light();
             out.push(act);
         }

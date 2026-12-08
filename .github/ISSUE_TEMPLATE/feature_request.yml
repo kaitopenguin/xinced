@@ -1,0 +1,31 @@
+name: Feature Request
+description: Propose a new audio DSP module, Now Playing theme/view, lyrics format improvement, or hardware control enhancement.
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: What capability or UI enhancement would you like to see in Xinced?
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Area
+      options:
+        - Audio Engine & DSP / USB DAC (`xincedd`)
+        - Now Playing View / Theme / Typography (`xinced-ui`)
+        - Lyrics Engine (.lrc / .elrc / .ttml / CJK)
+        - Hardware Controls / Power / CFW Integration
+        - Build / Packaging / Simulator
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Motivation & Mockup / Design Details
+      description: Explain how this fits TrimUI Brick Pro's 1024×768 screen and physical button controls.
+    validations:
+      required: false

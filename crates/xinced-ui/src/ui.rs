@@ -652,7 +652,7 @@ impl<'a> AppState<'a> {
                 });
 
                 let mut most = self.tracks.clone();
-                most.sort_by(|a, b| b.play_count.cmp(&a.play_count));
+                most.sort_by_key(|a| std::cmp::Reverse(a.play_count));
                 let most_ids: Vec<u32> = most.iter().take(50).map(|t| t.id).collect();
                 self.rows.push(ListRow::Group {
                     title: s.most_played.to_string(),
@@ -661,7 +661,7 @@ impl<'a> AppState<'a> {
                 });
 
                 let mut recent_add = self.tracks.clone();
-                recent_add.sort_by(|a, b| b.added_ts.cmp(&a.added_ts));
+                recent_add.sort_by_key(|a| std::cmp::Reverse(a.added_ts));
                 let recent_add_ids: Vec<u32> = recent_add.iter().take(50).map(|t| t.id).collect();
                 self.rows.push(ListRow::Group {
                     title: s.recently_added.to_string(),
@@ -670,7 +670,7 @@ impl<'a> AppState<'a> {
                 });
 
                 let mut recent_play = self.tracks.clone();
-                recent_play.sort_by(|a, b| b.last_played_ts.cmp(&a.last_played_ts));
+                recent_play.sort_by_key(|a| std::cmp::Reverse(a.last_played_ts));
                 let recent_play_ids: Vec<u32> = recent_play
                     .iter()
                     .filter(|t| t.last_played_ts > 0)
@@ -1160,7 +1160,7 @@ impl<'a> AppState<'a> {
                         && (bar_y - 12..bar_y + 16).contains(&my)
                         && self.daemon.duration_ms > 0
                     {
-                        let frac = ((mx - art_x) as f64 / 340.0).clamp(0.0, 1.0);
+                        let frac = (f64::from(mx - art_x) / 340.0).clamp(0.0, 1.0);
                         let target_ms = (frac * self.daemon.duration_ms as f64).round() as u64;
                         self.perform_seek_abs(target_ms, ipc);
                         return;
@@ -1209,12 +1209,11 @@ impl<'a> AppState<'a> {
                 ActionEvent::Right => {
                     self.top_power_focused = false;
                 }
-                ActionEvent::Y => {
-                    if self.daemon.current_track_id.is_some() {
+                ActionEvent::Y
+                    if self.daemon.current_track_id.is_some() => {
                         self.top_power_focused = false;
                         self.screen = Screen::NowPlaying;
                     }
-                }
                 _ => {}
             }
             return;
@@ -1279,12 +1278,11 @@ impl<'a> AppState<'a> {
                     }
                     _ => {}
                 },
-                ActionEvent::Y => {
-                    if self.daemon.current_track_id.is_some() {
+                ActionEvent::Y
+                    if self.daemon.current_track_id.is_some() => {
                         self.sidebar_focused = false;
                         self.screen = Screen::NowPlaying;
                     }
-                }
                 _ => {}
             }
             return;
@@ -1397,11 +1395,10 @@ impl<'a> AppState<'a> {
                     self.overlay = OverlayModal::ExitConfirm { row: 0 };
                 }
             }
-            ActionEvent::Y => {
-                if self.daemon.current_track_id.is_some() {
+            ActionEvent::Y
+                if self.daemon.current_track_id.is_some() => {
                     self.screen = Screen::NowPlaying;
                 }
-            }
             _ => {}
         }
     }
@@ -2207,7 +2204,6 @@ impl<'a> AppState<'a> {
         match act {
             ActionEvent::B | ActionEvent::X => {
                 self.overlay = OverlayModal::None;
-                return;
             }
             ActionEvent::Up => {
                 row = if row == 0 { ITEMS - 1 } else { row - 1 };
@@ -4605,7 +4601,7 @@ impl<'a> AppState<'a> {
                     "Gentle 5s fade-out and pause when timer expires",
                     self.daemon
                         .sleep_remaining_secs
-                        .map_or_else(|| "Off".to_string(), |s| format!("{}m", (s + 59) / 60)),
+                        .map_or_else(|| "Off".to_string(), |s| format!("{}m", s.div_ceil(60))),
                     None,
                 ),
                 (
@@ -4974,7 +4970,7 @@ impl<'a> AppState<'a> {
                 "Sleep Timer",
                 self.daemon
                     .sleep_remaining_secs
-                    .map_or_else(|| "Off".to_string(), |s| format!("{}m", (s + 59) / 60)),
+                    .map_or_else(|| "Off".to_string(), |s| format!("{}m", s.div_ceil(60))),
             ),
             ("Theme", self.theme.label().to_string()),
             ("Fullscreen Lyrics Blur", self.lyrics_blur.label().to_string()),
@@ -5522,14 +5518,14 @@ fn truncate_to_width(
 
 fn sort_tracks(list: &mut [&TrackMeta], order: SortOrder) {
     match order {
-        SortOrder::Alpha => list.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-        SortOrder::Year => list.sort_by(|a, b| b.year.cmp(&a.year)),
+        SortOrder::Alpha => list.sort_by_key(|a| a.title.to_lowercase()),
+        SortOrder::Year => list.sort_by_key(|a| std::cmp::Reverse(a.year)),
         SortOrder::Artist => {
-            list.sort_by(|a, b| a.display_artist.to_lowercase().cmp(&b.display_artist.to_lowercase()));
+            list.sort_by_key(|a| a.display_artist.to_lowercase());
         }
         SortOrder::HiResFirst => list.sort_by(|a, b| b.is_hires.cmp(&a.is_hires).then(a.title.cmp(&b.title))),
-        SortOrder::PlayCount => list.sort_by(|a, b| b.play_count.cmp(&a.play_count)),
-        SortOrder::RecentlyAdded => list.sort_by(|a, b| b.added_ts.cmp(&a.added_ts)),
+        SortOrder::PlayCount => list.sort_by_key(|a| std::cmp::Reverse(a.play_count)),
+        SortOrder::RecentlyAdded => list.sort_by_key(|a| std::cmp::Reverse(a.added_ts)),
     }
 }
 

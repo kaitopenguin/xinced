@@ -174,9 +174,9 @@ impl Biquad64 {
         let cos_w0 = w0.cos();
         let alpha = w0.sin() / (2.0 * q.max(0.1));
 
-        let b0 = (1.0 + cos_w0) * 0.5;
+        let b0 = f64::midpoint(1.0, cos_w0);
         let b1 = -(1.0 + cos_w0);
-        let b2 = (1.0 + cos_w0) * 0.5;
+        let b2 = f64::midpoint(1.0, cos_w0);
         let a0 = 1.0 + alpha;
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha;
@@ -231,8 +231,8 @@ impl ParametricEq10 {
         self.bands[2].set_peaking(sample_rate, EQ_FREQS[2], 1.1, f64::from(gains_db[2]));
         self.bands[3].set_peaking(sample_rate, EQ_FREQS[3], 1.1, f64::from(gains_db[3]));
         self.bands[4].set_high_shelf(sample_rate, EQ_FREQS[4], 0.707, f64::from(gains_db[4]));
-        for i in 5..10 {
-            self.bands[i] = Biquad64::identity();
+        for band in self.bands.iter_mut().skip(5) {
+            *band = Biquad64::identity();
         }
         self.active_count = 5;
     }
@@ -363,7 +363,7 @@ impl TpdfDither64 {
     pub fn quantize_i32(&mut self, sample: f64) -> i32 {
         // 24-bit TPDF dither in 32-bit container preserves 144dB dynamic range cleanly
         let dither = (self.next_unit() + self.next_unit()) / 8_388_608.0;
-        let scaled = ((sample + dither).clamp(-1.0, 1.0)) * (i32::MAX as f64);
+        let scaled = ((sample + dither).clamp(-1.0, 1.0)) * f64::from(i32::MAX);
         scaled.round() as i32
     }
 }

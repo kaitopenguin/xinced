@@ -129,14 +129,14 @@ fn apply_scanned_library(
                 }
             }
         }
-        if !new_queue.is_empty() {
-            engine.queue = new_queue;
-            engine.state.queue_len = engine.queue.len();
-            engine.state.queue_index = new_q_idx.min(engine.queue.len().saturating_sub(1));
-        } else {
+        if new_queue.is_empty() {
             engine.queue = scanned.iter().map(|t| t.id).collect();
             engine.state.queue_len = engine.queue.len();
             engine.state.queue_index = 0;
+        } else {
+            engine.queue = new_queue;
+            engine.state.queue_len = engine.queue.len();
+            engine.state.queue_index = new_q_idx.min(engine.queue.len().saturating_sub(1));
         }
     }
 

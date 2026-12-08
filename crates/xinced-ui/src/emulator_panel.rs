@@ -193,9 +193,9 @@ pub fn hit_test(buttons: &[EmuButton], mx: i32, my: i32) -> Option<ActionEvent> 
         .map(|b| b.action)
 }
 
-pub fn render_panel<'a>(
+pub fn render_panel(
     canvas: &mut Canvas<Window>,
-    fonts: &mut FontEngine<'a>,
+    fonts: &mut FontEngine<'_>,
     buttons: &[EmuButton],
     hovered: Option<ActionEvent>,
     pressed: Option<ActionEvent>,

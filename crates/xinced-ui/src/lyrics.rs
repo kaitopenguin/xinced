@@ -270,7 +270,7 @@ fn decode_lyrics_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let rest = bytes.get(2..).unwrap_or_default();
         let u16s: Vec<u16> = rest
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&u16s);
@@ -278,7 +278,7 @@ fn decode_lyrics_bytes(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let rest = bytes.get(2..).unwrap_or_default();
         let u16s: Vec<u16> = rest
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&u16s);
@@ -297,7 +297,7 @@ fn parse_plain_lyrics(raw: &str) -> Option<ParsedLyrics> {
     let text_lines: Vec<String> = raw
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !(l.starts_with('[') && l.ends_with(']')))
+        .filter(|l| !(l.is_empty() || (l.starts_with('[') && l.ends_with(']'))))
         .map(str::to_string)
         .collect();
     if text_lines.is_empty() {
@@ -734,8 +734,8 @@ fn is_intro_title_artist_match(line_text: &str, title: Option<&str>, artist: Opt
     if norm_line.is_empty() {
         return true;
     }
-    let norm_title = title.map(normalize_match_key).unwrap_or_default();
-    let norm_artist = artist.map(normalize_match_key).unwrap_or_default();
+    let norm_title = title.map_or_default(normalize_match_key);
+    let norm_artist = artist.map_or_default(normalize_match_key);
 
     if !norm_title.is_empty() && norm_line == norm_title {
         return true;

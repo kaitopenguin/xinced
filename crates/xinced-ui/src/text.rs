@@ -58,7 +58,11 @@ fn collect_linux_cjk_fallback_paths(dir: &Path, depth: usize, out: &mut Vec<std:
             collect_linux_cjk_fallback_paths(&p, depth + 1, out);
         } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
             let nl = name.to_ascii_lowercase();
-            let is_font = nl.ends_with(".ttf") || nl.ends_with(".otf") || nl.ends_with(".ttc");
+            let is_font = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ttf")
+                    || ext.eq_ignore_ascii_case("otf")
+                    || ext.eq_ignore_ascii_case("ttc")
+            });
             let is_cjk = nl.contains("fallback")
                 || nl.contains("cjk")
                 || nl.contains("droid")

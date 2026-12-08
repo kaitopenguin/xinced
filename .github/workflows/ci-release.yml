@@ -1,0 +1,235 @@
+name: CI & TrimUI Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-desktop-test:
+    name: Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Ubuntu system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # Pure-Rust decoding via symphonia + fontdue/image means FFmpeg dev libs are unnecessary
+          sudo apt-get install -y --no-install-recommends \
+            libsdl2-dev \
+            libsdl2-ttf-dev \
+            libsdl2-image-dev \
+            libasound2-dev \
+            pkg-config \
+            python3-pil
+
+      - name: Setup Python & Pillow on Windows
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Pillow on Windows
+        if: runner.os == 'Windows'
+        run: python -m pip install --upgrade pillow
+
+      - name: Generate vector icons & font assets (Linux)
+        if: runner.os == 'Linux'
+        run: python3 scripts/generate_assets.py
+
+      - name: Generate vector icons & font assets (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/generate_assets.py
+
+      - name: Run Clippy (-D warnings, zero-panic lints)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build Windows Release Simulator
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release --workspace
+
+      - name: Package Windows-Simulator-Test.zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "Windows-Simulator-Test"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "music") | Out-Null
+
+          Copy-Item "target\release\xincedd.exe" $stage -Force
+          Copy-Item "target\release\xinced-ui.exe" $stage -Force
+          Copy-Item "dist\Xinced\assets" $stage -Recurse -Force
+          if (Test-Path "dist\Xinced\eq_profiles") {
+            Copy-Item "dist\Xinced\eq_profiles" $stage -Recurse -Force
+          }
+          Copy-Item "dist\Xinced\LICENSE.txt" $stage -Force
+          Copy-Item "dist\Xinced\THIRD_PARTY_NOTICES.txt" $stage -Force
+
+          @'
+          @echo off
+          start "" "%~dp0xinced-ui.exe"
+          '@ | Set-Content -Path (Join-Path $stage "Start_Emulator.bat") -Encoding ASCII
+
+          @'
+          Xinced — Windows Simulator Quick Start & TrimUI Keymap
+          ======================================================
+          1. Copy your audio files (.flac, .wav, .m4a, .mp3, .ogg) and lyrics (.ttml/.elrc/.lrc)
+             into the .\music\ folder next to xinced-ui.exe.
+          2. Double-click Start_Emulator.bat or xinced-ui.exe (xincedd.exe starts automatically).
+
+          TrimUI Brick Pro Controls -> PC Keyboard Mapping:
+            D-Pad               : Arrow Keys
+            A (Confirm / Play)  : Z or Enter
+            B (Back / Close)    : X, Backspace, or Esc
+            X (Context Menu)    : C
+            Y (Switch View)     : V
+            F1 / F2             : F1 (EQ & Sleep Timer) / F2 (Clean DAC Reset)
+            L1 / R1             : Q / E (Settings Tabs / Prev & Next Track)
+            L2 / R2             : 1 / 2 (Seek -15s / +15s)
+            VOL+ / VOL-         : + / -
+            Fn HOLD Lock        : H or F3
+            SELECT / START      : Tab (Sort & Search) / Space or F10 (Exit Options)
+            SELECT + START      : Shift + Esc (Stop Audio & Quit All)
+          '@ | Set-Content -Path (Join-Path $stage "README_WINDOWS_SIMULATOR.txt") -Encoding UTF8
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "Windows-Simulator-Test.zip" -CompressionLevel Optimal
+
+      - name: Upload Windows-Simulator-Test artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Simulator-Test
+          path: Windows-Simulator-Test.zip
+          if-no-files-found: error
+
+  build-trimui-arm64:
+    name: Build TrimUI Brick Pro (ARM64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust & ARM64 GNU target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Install Zig & cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild,zig
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64-zigbuild
+
+      - name: Configure Ubuntu ARM64 multi-arch & sysroot libs
+        run: |
+          sudo dpkg --add-architecture arm64
+          CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          sudo tee /etc/apt/sources.list.d/arm64-ports.list >/dev/null <<EOF
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME} main universe restricted
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-updates main universe restricted
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-security main universe restricted
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil \
+            pkg-config \
+            zip \
+            libsdl2-dev:arm64 \
+            libasound2-dev:arm64
+
+      - name: Generate vector icons & font assets
+        run: python3 scripts/generate_assets.py
+
+      - name: Cross-compile ARM64 release for TrimUI Brick Pro
+        env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
+          RUSTFLAGS: "-C target-cpu=cortex-a53 -C target-feature=+neon,+crc -C link-arg=-Wl,--allow-shlib-undefined -L /usr/lib/aarch64-linux-gnu"
+        run: cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28 --workspace
+
+      - name: Stage & package Xinced-TrimUI-Brick-Pro-ARM64.zip
+        run: |
+          cp target/aarch64-unknown-linux-gnu/release/xincedd dist/Xinced/xincedd
+          cp target/aarch64-unknown-linux-gnu/release/xinced-ui dist/Xinced/xinced-ui
+          sed -i 's/\r$//' dist/Xinced/launch.sh
+          chmod +x dist/Xinced/launch.sh dist/Xinced/xincedd dist/Xinced/xinced-ui
+          (cd dist && zip -r ../Xinced-TrimUI-Brick-Pro-ARM64.zip Xinced)
+
+      - name: Upload Xinced-TrimUI-Brick-Pro-ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xinced-TrimUI-Brick-Pro-ARM64
+          path: Xinced-TrimUI-Brick-Pro-ARM64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [lint-and-desktop-test, build-trimui-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish Release with ARM64 & Windows Simulator ZIPs
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Xinced ${{ github.ref_name }} — TrimUI Brick Pro
+          generate_release_notes: true
+          body: |
+            ## Xinced ${{ github.ref_name }}
+
+            ### Quick Install — TrimUI Brick Pro (ARM64)
+            1. Download **`Xinced-TrimUI-Brick-Pro-ARM64.zip`** below.
+            2. Extract the `Xinced/` folder directly onto your SD card at **`/mnt/SDCARD/Apps/Xinced/`**.
+            3. Place your music library (`.flac`, `.wav`, `.alac`/`.m4a`, `.mp3`, `.ogg`, `.opus` + `.ttml`/`.elrc`/`.lrc`) in **`/mnt/SDCARD/Music/`**.
+            4. Launch **Xinced** from your Apps menu.
+
+            ### Quick Preview — Windows PC Simulator
+            1. Download **`Windows-Simulator-Test.zip`** below and extract anywhere.
+            2. Copy sample audio files into `.\music\` and run `Start_Emulator.bat` or `xinced-ui.exe`.
+          files: |
+            release-assets/Xinced-TrimUI-Brick-Pro-ARM64.zip
+            release-assets/Windows-Simulator-Test.zip

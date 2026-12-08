@@ -142,8 +142,7 @@ pub fn collect_bit_perfect_candidates(
 
     let dev_list: Vec<cpal::Device> = host
         .output_devices()
-        .map(Iterator::collect)
-        .unwrap_or_default();
+        .map_or_default(Iterator::collect);
 
     let mut ordered_devices: Vec<(cpal::Device, bool, bool)> = Vec::new();
     let mut seen_names: Vec<String> = Vec::new();
@@ -166,7 +165,7 @@ pub fn collect_bit_perfect_candidates(
             .as_deref()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let card_idx_pat = info.usb_card_idx.map(|i| format!("hw:{i}")).unwrap_or_default();
+        let card_idx_pat = info.usb_card_idx.map_or_default(|i| format!("hw:{i}"));
         let prefixes: &[&str] = match mix_mode {
             PlaybackMixMode::BitPerfectExclusive => &["hw:", "plughw:", "sysdefault:", "front:", ""],
             PlaybackMixMode::SharedGameMix => &["plughw:", "sysdefault:", "default", ""],
@@ -264,11 +263,9 @@ pub fn collect_bit_perfect_candidates(
                 if range_vec
                     .iter()
                     .any(|r| sr >= r.min_sample_rate().0 && sr <= r.max_sample_rate().0)
-                {
-                    if !valid_srs.contains(&sr) {
+                    && !valid_srs.contains(&sr) {
                         valid_srs.push(sr);
                     }
-                }
             }
         }
         if valid_srs.is_empty() {

@@ -630,7 +630,7 @@ impl AudioEngine {
     }
 
     pub fn set_autoeq(&mut self, profile: Option<String>) {
-        self.state.active_autoeq = profile.clone();
+        self.state.active_autoeq.clone_from(&profile);
         apply_autoeq_to_atomics(&self.atomics, profile.as_deref());
         self.save_current_device_profile();
         self.update_signal_path();
@@ -857,14 +857,14 @@ impl AudioEngine {
                 } else {
                     "internal_speaker".to_string()
                 };
-                if dev_id != self.state.active_device_id {
-                    self.apply_device_profile(&dev_id, &info.active_name);
-                } else {
+                if dev_id == self.state.active_device_id {
                     self.state.active_dac_name = info.active_name;
                     if let Some(cidx) = self.active_card_idx {
                         let hw_ok = device_manager::sync_hw_dac_volume(cidx, self.state.volume);
                         self.atomics.hw_mixer_active.store(hw_ok, Ordering::Release);
                     }
+                } else {
+                    self.apply_device_profile(&dev_id, &info.active_name);
                 }
                 if !is_usb {
                     if let Some(ob) = self.onboard_card_idx {
@@ -1717,30 +1717,22 @@ impl AudioRenderCore {
                 self.env_gain = (self.env_gain - self.fade_out_step).max(0.0);
             }
 
-            let (sl, sr, is_dop) = if lab_sig != AudioLabSignal::Off {
-                let (gl, gr) = self.sig_gen.next_frame(lab_sig, f64::from(self.sample_rate));
-                (gl, gr, false)
-            } else {
+            let (sl, sr, is_dop) = if lab_sig == AudioLabSignal::Off {
                 if self.cur_idx >= self.cur_pkt.len as usize {
                     let mut got_valid = false;
-                    loop {
-                        match self.pkt_rx.try_recv() {
-                            Ok(pkt) => {
-                                if pkt.packet_gen < self.local_seek_gen {
-                                    continue;
-                                }
-                                self.cur_pkt = pkt;
-                                self.cur_idx = 0;
-                                self.pkt_frames_consumed = 0;
-                                self.atomics.position_ms.store(pkt.pos_ms, Ordering::Release);
-                                self.atomics
-                                    .current_track_id
-                                    .store(pkt.track_id, Ordering::Release);
-                                got_valid = true;
-                                break;
-                            }
-                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                    while let Ok(pkt) = self.pkt_rx.try_recv() {
+                        if pkt.packet_gen < self.local_seek_gen {
+                            continue;
                         }
+                        self.cur_pkt = pkt;
+                        self.cur_idx = 0;
+                        self.pkt_frames_consumed = 0;
+                        self.atomics.position_ms.store(pkt.pos_ms, Ordering::Release);
+                        self.atomics
+                            .current_track_id
+                            .store(pkt.track_id, Ordering::Release);
+                        got_valid = true;
+                        break;
                     }
                     if !got_valid {
                         let silence = convert(0.0, &mut self.dither);
@@ -1761,6 +1753,9 @@ impl AudioRenderCore {
                 self.cur_idx += 2;
                 self.pkt_frames_consumed += 1;
                 (l, r, self.cur_pkt.is_dop)
+            } else {
+                let (gl, gr) = self.sig_gen.next_frame(lab_sig, f64::from(self.sample_rate));
+                (gl, gr, false)
             };
 
             let (out_l, out_r) = if is_dop {
@@ -1794,7 +1789,7 @@ impl AudioRenderCore {
             peak_l = peak_l.max(out_l.abs());
             peak_r = peak_r.max(out_r.abs());
             if let Some(slot) = self.fft_ring.get_mut(self.fft_pos & 127) {
-                *slot = ((out_l + out_r) * 0.5) as f32;
+                *slot = f64::midpoint(out_l, out_r) as f32;
             }
             self.fft_pos = (self.fft_pos + 1) & 127;
             if ch_count == 1 {
@@ -1996,10 +1991,10 @@ fn open_track_decoder(
     }
 
     let samples_decoded = (clamped_seek * u64::from(src_rate)) / 1000;
-    let resampler = if src_rate != device_sr {
-        SmartResampler64::new(src_rate, device_sr)
-    } else {
+    let resampler = if src_rate == device_sr {
         None
+    } else {
+        SmartResampler64::new(src_rate, device_sr)
     };
 
     Ok(OpenDecoder::Pcm {
@@ -2156,10 +2151,10 @@ fn process_cmd(
                 ..
             }) = active.as_mut()
             {
-                *resampler = if *src_rate != *device_sr {
-                    SmartResampler64::new(*src_rate, *device_sr)
-                } else {
+                *resampler = if *src_rate == *device_sr {
                     None
+                } else {
+                    SmartResampler64::new(*src_rate, *device_sr)
                 };
             }
             LoopAction::ResetStaging

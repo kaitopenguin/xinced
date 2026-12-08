@@ -79,7 +79,7 @@ impl DsdReader {
             if magic.get(0..4) != Some(b"FRM8") {
                 return Err(AudioError::Decode("not a DFF file".to_string()));
             }
-            let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let total_len = file.metadata().map_or(0, |m| m.len());
             let data_start = 128_u64.min(total_len);
             let _ = file.seek(SeekFrom::Start(data_start));
             let mut reader = Self {
