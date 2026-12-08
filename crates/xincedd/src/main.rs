@@ -148,7 +148,13 @@ fn main() {
     eprintln!("[xincedd] music dirs: {music_dirs:?}");
     let cache_path = cache_file_path();
 
+    let t0 = std::time::Instant::now();
     let mut tracks = load_cached_library(&cache_path).unwrap_or_default();
+    eprintln!(
+        "[xincedd] loaded {} tracks from cache in {}ms",
+        tracks.len(),
+        t0.elapsed().as_millis()
+    );
 
     let resume = load_resume();
     let mut engine = match AudioEngine::new(&resume) {
@@ -167,17 +173,23 @@ fn main() {
         return;
     }
 
-    // Spawn non-blocking background startup scan so SD card albums & new files appear automatically
+    // Only auto-scan on startup when cache is empty (first boot); otherwise load from library.bin in <30ms
+    // and rescan only when the user triggers RescanLibrary.
     let (scan_tx, scan_rx) = mpsc::channel::<Vec<TrackMeta>>();
-    let snapshot = tracks.clone();
-    thread::Builder::new()
-        .name("xincedd-scan".to_string())
-        .spawn(move || {
-            if let Ok(scanned) = scan_all_music_dirs(&snapshot) {
-                let _ = scan_tx.send(scanned);
-            }
-        })
-        .ok();
+    let mut rescan_in_flight = false;
+    if tracks.is_empty() {
+        rescan_in_flight = true;
+        let snapshot = tracks.clone();
+        let tx_clone = scan_tx.clone();
+        thread::Builder::new()
+            .name("xincedd-scan".to_string())
+            .spawn(move || {
+                if let Ok(scanned) = scan_all_music_dirs(&snapshot) {
+                    let _ = tx_clone.send(scanned);
+                }
+            })
+            .ok();
+    }
 
     let mut ticks: u64 = 0;
     let mut prev_cb_ticks = engine.atomics.cb_ticks.load(Ordering::Relaxed);
@@ -185,6 +197,7 @@ fn main() {
 
     loop {
         while let Ok(scanned) = scan_rx.try_recv() {
+            rescan_in_flight = false;
             let changed = scanned.len() != tracks.len()
                 || scanned
                     .iter()
@@ -205,19 +218,20 @@ fn main() {
                 }
                 ClientRequest::GetLibrary => DaemonResponse::Library(tracks.clone()),
                 ClientRequest::RescanLibrary => {
-                    match scan_all_music_dirs(&tracks) {
-                        Ok(scanned) => {
-                            apply_scanned_library(
-                                &mut engine,
-                                &mut tracks,
-                                scanned,
-                                &cache_path,
-                                &resume,
-                            );
-                            DaemonResponse::Library(tracks.clone())
-                        }
-                        Err(e) => DaemonResponse::Error(e.to_string()),
+                    if !rescan_in_flight {
+                        rescan_in_flight = true;
+                        let snapshot = tracks.clone();
+                        let tx_clone = scan_tx.clone();
+                        thread::Builder::new()
+                            .name("xincedd-rescan".to_string())
+                            .spawn(move || {
+                                if let Ok(scanned) = scan_all_music_dirs(&snapshot) {
+                                    let _ = tx_clone.send(scanned);
+                                }
+                            })
+                            .ok();
                     }
+                    DaemonResponse::Library(tracks.clone())
                 }
                 ClientRequest::PlayQueue {
                     track_ids,

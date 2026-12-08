@@ -344,10 +344,12 @@ impl InputHandler {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn trigger_press(&mut self, act: ActionEvent, out: &mut Vec<ActionEvent>) {
         self.press(act, out);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn trigger_release(&mut self, act: ActionEvent) {
         self.release(act);
     }

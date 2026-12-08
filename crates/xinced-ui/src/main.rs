@@ -16,6 +16,7 @@ use assets::{CoverArtBundle, IconSet};
 use input::{ActionEvent, InputHandler};
 use ipc_client::IpcClient;
 use sdl2::event::Event;
+#[cfg(windows)]
 use sdl2::mouse::MouseButton;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

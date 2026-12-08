@@ -302,6 +302,7 @@ pub fn scan_music_dirs(
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut tracks = Vec::new();
     let mut any_root_existed = false;
+    let mut io_batch = 0_u32;
 
     for root in roots {
         if !root.exists() {
@@ -341,6 +342,12 @@ pub fn scan_music_dirs(
 
             let meta = read_track_metadata(0, root, path, &ext_lower, prev);
             tracks.push(meta);
+
+            // Yield microSD I/O bandwidth periodically so background scanning never starves audio decoding
+            io_batch = io_batch.wrapping_add(1);
+            if io_batch.is_multiple_of(12) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
     }
 

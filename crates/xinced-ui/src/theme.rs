@@ -4,12 +4,19 @@ use sdl2::rect::Rect;
 use sdl2::render::Canvas;
 use sdl2::video::Window;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const BG_ELEVATED: Color = Color::RGB(22, 24, 29); // #16181D
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const BG_CARD: Color = Color::RGB(30, 32, 40); // #1E2028
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const TEXT_PRIMARY: Color = Color::RGB(248, 250, 252); // #F8FAFC
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const TEXT_MUTED: Color = Color::RGBA(248, 250, 252, 168);
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const TEXT_DIM: Color = Color::RGBA(255, 255, 255, 72);
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ACCENT_PURPLE: Color = Color::RGB(140, 122, 245); // Liner signature accent
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ACCENT_CYAN: Color = Color::RGB(56, 189, 248); // #38BDF8
 pub const ACCENT_AMBER: Color = Color::RGB(217, 119, 6); // #D97706 Hi-Res Metal cassette
 

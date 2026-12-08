@@ -29,6 +29,8 @@ pub struct DacProbeInfo {
     pub device_id: String,
     pub kind: DeviceKind,
     pub usb_card_idx: Option<u32>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub usb_pcm_dev: u32,
     pub usb_card_id: Option<String>,
     pub usb_card_name: Option<String>,
     pub onboard_card_idx: Option<u32>,
@@ -45,6 +47,7 @@ impl Default for DacProbeInfo {
             device_id: "internal_speaker".to_string(),
             kind: DeviceKind::InternalSpeaker,
             usb_card_idx: None,
+            usb_pcm_dev: 0,
             usb_card_id: None,
             usb_card_name: None,
             onboard_card_idx: None,
@@ -357,12 +360,44 @@ fn parse_alsa_stream0_caps(stream_txt: &str) -> DeviceCapabilities {
     }
 }
 
-/// Scan `/proc/asound/cards` & `/dev/snd/` (Linux) or CPAL devices (Windows) for USB DACs & onboard audio.
+#[cfg(target_os = "linux")]
+fn parse_proc_asound_pcm() -> HashMap<u32, u32> {
+    let mut playback_devs: HashMap<u32, u32> = HashMap::new();
+    if let Ok(pcm_txt) = fs::read_to_string("/proc/asound/pcm") {
+        for line in pcm_txt.lines() {
+            let lower = line.to_ascii_lowercase();
+            if !lower.contains("playback") {
+                continue;
+            }
+            if let Some((prefix, _)) = line.split_once(':') {
+                if let Some((card_s, dev_s)) = prefix.trim().split_once('-') {
+                    if let (Ok(card_id), Ok(dev_id)) =
+                        (card_s.trim().parse::<u32>(), dev_s.trim().parse::<u32>())
+                    {
+                        playback_devs
+                            .entry(card_id)
+                            .and_modify(|prev| {
+                                if dev_id < *prev {
+                                    *prev = dev_id;
+                                }
+                            })
+                            .or_insert(dev_id);
+                    }
+                }
+            }
+        }
+    }
+    playback_devs
+}
+
+/// Scan `/proc/asound/cards` & `/proc/asound/pcm` (Linux) or CPAL devices (Windows)
+/// for USB DACs (`card >= 1`) & onboard audio (`card 0`).
 #[must_use]
 pub fn probe_dac_info() -> DacProbeInfo {
     #[cfg(target_os = "linux")]
     {
         let mut info = DacProbeInfo::default();
+        let pcm_playback = parse_proc_asound_pcm();
         if let Ok(cards_txt) = fs::read_to_string("/proc/asound/cards") {
             for line in cards_txt.lines() {
                 let trimmed = line.trim_start();
@@ -381,7 +416,11 @@ pub fn probe_dac_info() -> DacProbeInfo {
                 let Some((id_part, desc_part)) = rest.split_once("]:") else {
                     continue;
                 };
-                let short_id = id_part.trim().to_string();
+                let proc_id = fs::read_to_string(format!("/proc/asound/card{card_idx}/id"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let short_id = proc_id.unwrap_or_else(|| id_part.trim().to_string());
                 let desc = desc_part.trim().to_string();
                 let lower = format!("{short_id} {desc}").to_ascii_lowercase();
 
@@ -392,18 +431,19 @@ pub fn probe_dac_info() -> DacProbeInfo {
                     .unwrap_or_default();
                 let stream_lower = stream_txt.to_ascii_lowercase();
 
-        let is_onboard = card_idx == 0
+                let is_onboard = card_idx == 0
                     || lower.contains("audiocodec")
                     || lower.contains("sun50i")
                     || lower.contains("sunxi")
                     || lower.contains("hdmi");
-                let is_usb = card_idx >= 1
-                    && (!is_onboard
-                        || lower.contains("usb")
-                        || !mixer_txt.is_empty()
-                        || !stream_lower.is_empty());
+                let has_playback = pcm_playback.contains_key(&card_idx)
+                    || stream_lower.contains("playback")
+                    || !mixer_txt.is_empty()
+                    || lower.contains("usb");
+                let is_usb = card_idx >= 1 && !is_onboard && has_playback;
 
                 if is_usb && info.usb_card_idx.is_none() {
+                    let pcm_dev = pcm_playback.get(&card_idx).copied().unwrap_or(0);
                     let (vid, pid, prod) = read_usb_vid_pid_for_card(card_idx);
                     let raw_name = prod.unwrap_or_else(|| {
                         desc.split(" - ")
@@ -424,6 +464,7 @@ pub fn probe_dac_info() -> DacProbeInfo {
 
                     info.cx31993_detected = is_cx;
                     info.usb_card_idx = Some(card_idx);
+                    info.usb_pcm_dev = pcm_dev;
                     info.usb_card_id = Some(short_id.clone());
                     info.usb_card_name = Some(commercial.clone());
                     info.capabilities = parse_alsa_stream0_caps(&stream_txt);
@@ -509,16 +550,45 @@ pub fn probe_dac_info() -> DacProbeInfo {
 pub fn route_allwinner_audio(_onboard_card_idx: u32, _headphones_plugged: bool) {}
 
 /// Never override card 0 hardware mixer registers. For external USB DACs (`card >= 1`),
-/// keep hardware mixer unmuted at 100% (0 dB) and return `false` so precision 64-bit
-/// software volume operates linearly (`100% == 1.0`) without double attenuation.
+/// inspect `amixer -c <card_id> scontrols`, unmute & set 100% playback controls on that
+/// USB card only, and return `false` so precision 64-bit software volume runs linearly (`100% == 1.0`).
 pub fn sync_hw_dac_volume(card_idx: u32, _vol_0_1: f32) -> bool {
     #[cfg(target_os = "linux")]
     if card_idx >= 1 {
         use std::process::Command;
         let card_s = card_idx.to_string();
-        for ctl in ["PCM", "Headphone", "Speaker", "Master", "DAC"] {
+        let mut controls: Vec<String> = Vec::new();
+        if let Ok(out) = Command::new("amixer").args(["-c", &card_s, "scontrols"]).output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some(q1) = line.find('\'') {
+                    if let Some(q2_rel) = line[q1 + 1..].find('\'') {
+                        let name = &line[q1 + 1..q1 + 1 + q2_rel];
+                        let nl = name.to_ascii_lowercase();
+                        let is_capture = nl.contains("mic") || nl.contains("capture") || nl.contains("agc");
+                        let is_playback = nl.contains("pcm")
+                            || nl.contains("headphone")
+                            || nl.contains("speaker")
+                            || nl.contains("master")
+                            || nl.contains("dac")
+                            || nl.contains("playback")
+                            || nl.contains("line")
+                            || nl.contains("ear");
+                        if !is_capture && is_playback && !controls.iter().any(|c| c == name) {
+                            controls.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for fallback in ["PCM", "Headphone", "Speaker", "Master", "DAC"] {
+            if !controls.iter().any(|c| c.eq_ignore_ascii_case(fallback)) {
+                controls.push(fallback.to_string());
+            }
+        }
+        for ctl in controls {
             let _ = Command::new("amixer")
-                .args(["-q", "-c", &card_s, "sset", ctl, "100%", "unmute"])
+                .args(["-q", "-c", &card_s, "sset", &ctl, "100%", "unmute"])
                 .status();
         }
     }

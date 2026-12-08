@@ -277,11 +277,7 @@ pub fn collect_bit_perfect_candidates(
         if valid_fmts.is_empty() {
             valid_fmts = vec![def_fmt, SampleFormat::I32, SampleFormat::I16, SampleFormat::F32];
         } else {
-            let pref = if is_usb {
-                [SampleFormat::I32, SampleFormat::F32, SampleFormat::I16]
-            } else {
-                [SampleFormat::I16, SampleFormat::I32, SampleFormat::F32]
-            };
+            let pref = [SampleFormat::I16, SampleFormat::I32, SampleFormat::F32];
             let mut sorted = Vec::new();
             for p in pref {
                 if valid_fmts.contains(&p) {

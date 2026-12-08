@@ -47,6 +47,16 @@ pub fn load_lyrics_for_track_meta(
     title: Option<&str>,
     artist: Option<&str>,
 ) -> Result<ParsedLyrics, LyricsError> {
+    let mut parsed = load_lyrics_unfiltered(audio_path, title, artist)?;
+    filter_lyrics_header_and_credits(&mut parsed, title, artist);
+    Ok(parsed)
+}
+
+fn load_lyrics_unfiltered(
+    audio_path: &str,
+    title: Option<&str>,
+    artist: Option<&str>,
+) -> Result<ParsedLyrics, LyricsError> {
     let path = Path::new(audio_path);
     let candidate_files = collect_lyric_candidates(path, title, artist);
 
@@ -567,7 +577,9 @@ pub fn parse_lrc(raw: &str) -> Result<ParsedLyrics, LyricsError> {
             if let Some(close) = rest.find(']') {
                 let tag = &rest[1..close];
                 if let Some(ms) = parse_timestamp(tag) {
-                    stamps.push(ms);
+                    if !stamps.contains(&ms) {
+                        stamps.push(ms);
+                    }
                     rest = &rest[close + 1..];
                     continue;
                 }
@@ -694,7 +706,109 @@ pub fn parse_lrc(raw: &str) -> Result<ParsedLyrics, LyricsError> {
         }
     }
 
-    Ok(ParsedLyrics { lines })
+    let mut parsed = ParsedLyrics { lines };
+    filter_lyrics_header_and_credits(&mut parsed, None, None);
+    Ok(parsed)
+}
+
+fn normalize_match_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_intro_title_artist_match(line_text: &str, title: Option<&str>, artist: Option<&str>) -> bool {
+    let norm_line = normalize_match_key(line_text);
+    if norm_line.is_empty() {
+        return true;
+    }
+    let norm_title = title.map(normalize_match_key).unwrap_or_default();
+    let norm_artist = artist.map(normalize_match_key).unwrap_or_default();
+
+    if !norm_title.is_empty() && norm_line == norm_title {
+        return true;
+    }
+    if !norm_artist.is_empty() && norm_line == norm_artist {
+        return true;
+    }
+    if !norm_title.is_empty() && !norm_artist.is_empty() {
+        let ta = format!("{norm_title} {norm_artist}");
+        let at = format!("{norm_artist} {norm_title}");
+        if norm_line.contains(&ta) || norm_line.contains(&at) {
+            return true;
+        }
+        if let Some((left, right)) = line_text.split_once(" - ") {
+            let nl = normalize_match_key(left);
+            let nr = normalize_match_key(right);
+            if (nl == norm_title && nr == norm_artist)
+                || (nl == norm_artist && nr == norm_title)
+                || (nl.len() >= 2 && (nl == norm_title || nl == norm_artist) && (nr == norm_title || nr == norm_artist))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Post-process parsed lyrics to strip leftover `<mm:ss.xx>` / `[mm:ss.xx]` tags,
+/// vocal prefixes (`v1:`, `v2:`, `bg:`), intro `<title> - <artist>` headers (within first 12s or 4 lines),
+/// and production credit lines.
+pub fn filter_lyrics_header_and_credits(
+    parsed: &mut ParsedLyrics,
+    title: Option<&str>,
+    artist: Option<&str>,
+) {
+    let mut cleaned_lines: Vec<LyricLine> = Vec::with_capacity(parsed.lines.len());
+    let orig_total = parsed.lines.len();
+
+    for (idx, mut line) in parsed.lines.drain(..).enumerate() {
+        line.text = clean_lyric_content(&line.text, false);
+        for w in &mut line.words {
+            let trimmed_w = clean_lyric_content(&w.text, false);
+            w.text = if trimmed_w.is_empty() {
+                String::new()
+            } else {
+                format!("{trimmed_w} ")
+            };
+        }
+        line.words.retain(|w| !w.text.trim().is_empty());
+        if let Some(last) = line.words.last_mut() {
+            last.text = last.text.trim_end().to_string();
+        }
+        if line.words.is_empty() && !line.text.is_empty() {
+            line.words = interpolate_words(&line.text, line.start_ms, line.end_ms);
+        }
+
+        if line.text.is_empty() || is_metadata_credit_line(&line.text, line.start_ms) {
+            continue;
+        }
+
+        let in_intro = line.start_ms <= 12_000 || idx < 4.min(orig_total);
+        if in_intro && is_intro_title_artist_match(&line.text, title, artist) {
+            continue;
+        }
+
+        cleaned_lines.push(line);
+    }
+
+    while cleaned_lines.first().is_some_and(|l| l.is_interlude) {
+        cleaned_lines.remove(0);
+    }
+
+    parsed.lines = cleaned_lines;
 }
 
 fn is_lrc_header_tag(tag_lower: &str) -> bool {
@@ -716,8 +830,8 @@ fn is_metadata_credit_line(text: &str, start_ms: u64) -> bool {
     {
         return !trimmed.contains("• • •");
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let credit_prefixes = [
+    let lower = trimmed.to_lowercase();
+    const CREDIT_KEYWORDS: &[&str] = &[
         "lyrics by",
         "lyric by",
         "composed by",
@@ -725,20 +839,42 @@ fn is_metadata_credit_line(text: &str, start_ms: u64) -> bool {
         "arranged by",
         "produced by",
         "music by",
+        "mixed by",
+        "mastered by",
+        "lyricist:",
+        "composer:",
+        "arranger:",
+        "producer:",
+        "vocal:",
         "ti:",
         "ar:",
         "al:",
         "by:",
         "id:",
         "sáng tác:",
-        "ca sĩ:",
+        "sáng tác：",
         "thể hiện:",
+        "thể hiện：",
+        "trình bày:",
+        "trình bày：",
+        "hòa âm:",
+        "hoà âm:",
+        "phối khí:",
+        "biên khúc:",
+        "thu âm:",
+        "ca sĩ:",
         "lời:",
+        "詞：",
+        "曲：",
+        "編曲：",
+        "詞:",
+        "曲:",
+        "編曲:",
     ];
-    if credit_prefixes.iter().any(|p| lower.starts_with(p)) {
+    if CREDIT_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
         return true;
     }
-    if start_ms <= 20_000 && (lower.starts_with("作词") || lower.starts_with("作曲") || lower.starts_with("编曲")) {
+    if start_ms <= 20_000 && (lower.contains("作词") || lower.contains("作曲") || lower.contains("编曲")) {
         return true;
     }
     false
@@ -815,6 +951,24 @@ fn strip_vocal_prefixes(raw: &str) -> String {
         }
         if !matched {
             break;
+        }
+    }
+    // Strip any inline vocal prefixes remaining mid-string after tag cleanup
+    for pref in ["v1:", "v2:", "bg:"] {
+        while let Some(pos) = s.to_ascii_lowercase().find(pref) {
+            let before_str = s.get(..pos).unwrap_or("");
+            let before_ok = pos == 0 || before_str.ends_with(char::is_whitespace);
+            if before_ok {
+                let before = before_str.trim_end();
+                let after = s.get(pos + pref.len()..).unwrap_or("").trim_start();
+                s = if before.is_empty() {
+                    after.to_string()
+                } else {
+                    format!("{before} {after}")
+                };
+            } else {
+                break;
+            }
         }
     }
     s
@@ -1075,5 +1229,23 @@ mod tests {
         assert_eq!(parsed.lines[1].text, "Second line");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_filter_intro_headers_and_production_credits() {
+        let lrc = "\
+[00:01.00]Ánh Đêm - Ca Sĩ Demo
+[00:03.50]Sáng tác: Nhạc Sĩ A
+[00:05.00]Thể hiện: Ca Sĩ Demo · Hòa âm: Studio B
+[00:07.00]詞：Yamada / 曲：Tanaka / 編曲：Sato
+[00:09.00]Mixed by Engineer X
+[00:13.00][00:13.00] v1: <00:13.20>Real <00:13.60>bg: lyric line
+[00:18.00]V2: Second verse stays cleanly
+";
+        let mut parsed = parse_lrc(lrc).unwrap_or_default();
+        filter_lyrics_header_and_credits(&mut parsed, Some("Ánh Đêm"), Some("Ca Sĩ Demo"));
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].text, "Real lyric line");
+        assert_eq!(parsed.lines[1].text, "Second verse stays cleanly");
     }
 }

@@ -20,3 +20,6 @@ toml = "0.8"
 bincode = "1.3"
 thiserror = "2.0"
 walkdir = "2.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.9"

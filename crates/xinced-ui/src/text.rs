@@ -33,10 +33,42 @@ pub struct FontEngine<'a> {
     semibold: Font,
     bold: Font,
     mono: Font,
+    fallback_fonts: Vec<Font>,
     creator: &'a TextureCreator<WindowContext>,
     cache: HashMap<TextCacheKey, CachedText<'a>>,
     lru_order: Vec<TextCacheKey>,
     max_entries: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_cjk_fallback_paths(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if depth > 4 || out.len() >= 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_linux_cjk_fallback_paths(&p, depth + 1, out);
+        } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            let nl = name.to_ascii_lowercase();
+            let is_font = nl.ends_with(".ttf") || nl.ends_with(".otf") || nl.ends_with(".ttc");
+            let is_cjk = nl.contains("fallback")
+                || nl.contains("cjk")
+                || nl.contains("droid")
+                || nl.contains("wqy")
+                || nl.contains("noto")
+                || nl.contains("han");
+            if is_font && is_cjk && !out.contains(&p) {
+                out.push(p);
+                if out.len() >= 4 {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 impl<'a> FontEngine<'a> {
@@ -57,11 +89,60 @@ impl<'a> FontEngine<'a> {
                 .map_err(|e| format!("failed to parse font {name}: {e}"))
         };
 
+        let mut fallback_fonts = Vec::new();
+        for fb_name in [
+            "FallbackCJK.ttf",
+            "DroidSansFallback.ttf",
+            "NotoSansCJKjp-Regular.otf",
+            "NotoSansCJK-Regular.ttc",
+        ] {
+            let fb_path = fonts_dir.join(fb_name);
+            if let Ok(bytes) = fs::read(&fb_path) {
+                if let Ok(fb) = Font::from_bytes(bytes, settings) {
+                    fallback_fonts.push(fb);
+                    break;
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if fallback_fonts.is_empty() {
+            let mut sys_paths = Vec::new();
+            collect_linux_cjk_fallback_paths(Path::new("/usr/share/fonts"), 0, &mut sys_paths);
+            for sp in sys_paths {
+                if let Ok(bytes) = fs::read(&sp) {
+                    if let Ok(fb) = Font::from_bytes(bytes, settings) {
+                        fallback_fonts.push(fb);
+                        if fallback_fonts.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if fallback_fonts.is_empty() {
+            for win_path in [
+                r"C:\Windows\Fonts\YuGothR.ttc",
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\malgun.ttf",
+            ] {
+                if let Ok(bytes) = fs::read(win_path) {
+                    if let Ok(fb) = Font::from_bytes(bytes, settings) {
+                        fallback_fonts.push(fb);
+                        break;
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             regular: load_font("Inter-Regular.ttf")?,
             semibold: load_font("Inter-SemiBold.ttf")?,
             bold: load_font("Inter-Bold.ttf")?,
             mono: load_font("JetBrainsMono-Medium.ttf")?,
+            fallback_fonts,
             creator,
             cache: HashMap::with_capacity(512),
             lru_order: Vec::with_capacity(512),
@@ -78,26 +159,41 @@ impl<'a> FontEngine<'a> {
         }
     }
 
+    fn font_for_char<'f>(&'f self, primary: &'f Font, ch: char) -> &'f Font {
+        if ch == '\n' || ch == '\r' || primary.lookup_glyph_index(ch) != 0 {
+            return primary;
+        }
+        for fb in &self.fallback_fonts {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return fb;
+            }
+        }
+        primary
+    }
+
     #[must_use]
     pub fn measure_width(&self, face: FontFace, size_px: f32, text: &str) -> u32 {
-        let font = self.font_for(face);
+        let primary = self.font_for(face);
         let mut total_w = 0.0_f32;
         let mut min_x = 0.0_f32;
         let mut max_x = 0.0_f32;
-        let mut prev: Option<char> = None;
+        let mut prev: Option<(char, *const Font)> = None;
         for ch in text.chars() {
-            if let Some(p) = prev {
-                if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
-                    total_w += kern;
+            let f = self.font_for_char(primary, ch);
+            if let Some((p_ch, p_font)) = prev {
+                if std::ptr::eq(p_font, f) {
+                    if let Some(kern) = f.horizontal_kern(p_ch, ch, size_px) {
+                        total_w += kern;
+                    }
                 }
             }
-            let metrics = font.metrics(ch, size_px);
+            let metrics = f.metrics(ch, size_px);
             let gx = total_w + metrics.xmin as f32;
             min_x = min_x.min(gx);
             max_x = max_x.max(gx + metrics.width as f32);
             total_w += metrics.advance_width;
             max_x = max_x.max(total_w);
-            prev = Some(ch);
+            prev = Some((ch, std::ptr::from_ref(f)));
         }
         let left_shift = (-min_x).ceil().max(0.0);
         ((max_x + left_shift).ceil() as u32 + 1).max(1)
@@ -312,38 +408,47 @@ impl<'a> FontEngine<'a> {
         size_px: f32,
         text: &str,
     ) -> Result<CachedText<'a>, String> {
-        let font = self.font_for(face);
-        let line_metrics = font.horizontal_line_metrics(size_px);
+        let primary = self.font_for(face);
+        let line_metrics = primary.horizontal_line_metrics(size_px);
         let ascent = line_metrics.map_or(size_px * 0.82, |m| m.ascent);
         let descent = line_metrics.map_or(-size_px * 0.24, |m| m.descent);
         // Reserve 6px above ascent for tall uppercase Vietnamese diacritics (e.g. Ắ, Ầ, Ể)
         let pad_top = 6.0_f32;
-        let line_h = (ascent - descent + 11.0).ceil().max(size_px.ceil() + 8.0) as u32;
+        let mut line_h = (ascent - descent + 11.0).ceil().max(size_px.ceil() + 8.0) as u32;
         let baseline = ascent + pad_top;
 
         let mut glyphs = Vec::with_capacity(text.chars().count());
         let mut total_w = 0.0_f32;
         let mut min_x = 0.0_f32;
         let mut max_x = 0.0_f32;
-        let mut prev: Option<char> = None;
+        let mut min_gy = 0.0_f32;
+        let mut max_gy = line_h as f32;
+        let mut prev: Option<(char, *const Font)> = None;
 
         for ch in text.chars() {
-            if let Some(p) = prev {
-                if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
-                    total_w += kern;
+            let f = self.font_for_char(primary, ch);
+            if let Some((p_ch, p_font)) = prev {
+                if std::ptr::eq(p_font, f) {
+                    if let Some(kern) = f.horizontal_kern(p_ch, ch, size_px) {
+                        total_w += kern;
+                    }
                 }
             }
-            let (metrics, bitmap) = font.rasterize(ch, size_px);
+            let (metrics, bitmap) = f.rasterize(ch, size_px);
             let gx = total_w + metrics.xmin as f32;
             let gy = baseline - metrics.height as f32 - metrics.ymin as f32;
             min_x = min_x.min(gx);
             max_x = max_x.max(gx + metrics.width as f32);
+            min_gy = min_gy.min(gy);
+            max_gy = max_gy.max(gy + metrics.height as f32 + 2.0);
             total_w += metrics.advance_width;
             max_x = max_x.max(total_w);
             glyphs.push((metrics, bitmap, gx, gy));
-            prev = Some(ch);
+            prev = Some((ch, std::ptr::from_ref(f)));
         }
 
+        let top_shift = (-min_gy).ceil().max(0.0);
+        line_h = ((max_gy + top_shift).ceil() as u32).max(line_h);
         let left_shift = (-min_x).ceil().max(0.0);
         let width = ((max_x + left_shift).ceil() as u32 + 1).max(1);
 
@@ -359,7 +464,7 @@ impl<'a> FontEngine<'a> {
 
         for (metrics, bitmap, gx, gy) in glyphs {
             let origin_x = (gx + left_shift).round() as i32;
-            let origin_y = gy.round() as i32;
+            let origin_y = (gy + top_shift).round() as i32;
             for row in 0..metrics.height {
                 let dy = origin_y + row as i32;
                 if dy < 0 || dy >= line_h as i32 {
@@ -428,6 +533,42 @@ impl<'a> FontEngine<'a> {
             true
         } else {
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cjk_fallback_font_glyph_coverage() {
+        let candidates = [
+            Path::new("dist/Xinced/assets/fonts/FallbackCJK.ttf"),
+            Path::new("../../dist/Xinced/assets/fonts/FallbackCJK.ttf"),
+        ];
+        let Some(fb_path) = candidates.iter().copied().find(|p| p.exists()) else {
+            return;
+        };
+        let Ok(bytes) = fs::read(fb_path) else {
+            return;
+        };
+        let Ok(fb) = Font::from_bytes(
+            bytes,
+            FontSettings {
+                collection_index: 0,
+                scale: 64.0,
+                load_substitutions: true,
+            },
+        ) else {
+            return;
+        };
+        for ch in ['あ', 'ア', '漢', '한'] {
+            assert_ne!(
+                fb.lookup_glyph_index(ch),
+                0,
+                "FallbackCJK.ttf missing glyph for {ch}"
+            );
         }
     }
 }

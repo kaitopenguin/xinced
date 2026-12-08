@@ -398,6 +398,22 @@ def download_fonts() -> None:
     else:
         print("[font] all Inter fonts exist")
 
+    cjk_dest = FONTS_DIR / "FallbackCJK.ttf"
+    if not (cjk_dest.exists() and cjk_dest.stat().st_size > 100_000):
+        cjk_url = "https://github.com/aosp-mirror/platform_frameworks_base/raw/master/data/fonts/DroidSansFallback.ttf"
+        print("[font] downloading FallbackCJK.ttf (DroidSansFallback.ttf) for CJK lyrics...")
+        req = urllib.request.Request(cjk_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            cjk_dest.write_bytes(resp.read())
+        print(f"[font] saved FallbackCJK.ttf ({cjk_dest.stat().st_size} bytes)")
+    else:
+        print("[font] exists: FallbackCJK.ttf")
+
+    win_fonts_dir = ROOT / "Xinced_Windows_Test" / "assets" / "fonts"
+    if win_fonts_dir.exists():
+        import shutil
+        shutil.copy2(cjk_dest, win_fonts_dir / "FallbackCJK.ttf")
+
 
 def main() -> None:
     for size, out_dir in ((24, ICONS_24_DIR), (32, ICONS_32_DIR)):

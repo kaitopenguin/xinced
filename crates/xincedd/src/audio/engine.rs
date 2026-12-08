@@ -31,7 +31,30 @@ use xinced_proto::{
     PlaybackMixMode, RepeatMode, ReplayGainMode, SignalPathInfo, TrackMeta,
 };
 
-const PACKET_SAMPLES: usize = 512; // 256 stereo f64 frames (~4KB/packet; 64 packets = 256KB)
+const PACKET_SAMPLES: usize = 512; // 256 stereo f64 frames (~4KB/packet)
+const RING_PACKETS: usize = 300; // 76,800 stereo frames (>= 1.5s @ 48kHz / 44.1kHz)
+
+#[cfg(target_os = "linux")]
+struct AlsaDirectStream {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AlsaDirectStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+enum PlaybackStream {
+    Cpal(#[allow(dead_code)] cpal::Stream),
+    #[cfg(target_os = "linux")]
+    Alsa(#[allow(dead_code)] AlsaDirectStream),
+}
 
 #[derive(Clone, Copy)]
 pub struct AudioPacket {
@@ -224,7 +247,7 @@ pub struct AudioEngine {
     pub atomics: Arc<SharedAudioAtomics>,
     cmd_tx: Sender<DecoderCmd>,
     pkt_rx: Receiver<AudioPacket>,
-    _stream: Option<cpal::Stream>,
+    _stream: Option<PlaybackStream>,
     active_card_idx: Option<u32>,
     onboard_card_idx: Option<u32>,
     pub using_usb_dac: bool,
@@ -280,7 +303,7 @@ impl AudioEngine {
             thread::sleep(Duration::from_millis(120));
         }
 
-        let (pkt_tx, pkt_rx) = bounded::<AudioPacket>(64);
+        let (pkt_tx, pkt_rx) = bounded::<AudioPacket>(RING_PACKETS);
         let (cmd_tx, cmd_rx) = bounded::<DecoderCmd>(32);
 
         let mut profile_store = DeviceProfileStore::load();
@@ -290,7 +313,7 @@ impl AudioEngine {
         let init_prof = profile_store.get_or_default(&init_dev_id, &init_dev_name);
 
         let (stream, device_sr, info, using_usb, fmt_label, is_excl) =
-            match open_cpal_stream(
+            match open_output_stream(
                 Arc::clone(&atomics),
                 pkt_rx.clone(),
                 resume.output_mode,
@@ -736,7 +759,7 @@ impl AudioEngine {
         self._stream = None;
         self.atomics.flush_ring.store(true, Ordering::Release);
         while self.pkt_rx.try_recv().is_ok() {}
-        if let Ok((stream, sr, info, is_usb, fmt_label, is_excl)) = open_cpal_stream(
+        if let Ok((stream, sr, info, is_usb, fmt_label, is_excl)) = open_output_stream(
             Arc::clone(&self.atomics),
             self.pkt_rx.clone(),
             self.state.output_mode,
@@ -784,7 +807,7 @@ impl AudioEngine {
             .current_track
             .as_ref()
             .map_or(48_000, |t| t.sample_rate);
-        match open_cpal_stream(
+        match open_output_stream(
             Arc::clone(&self.atomics),
             self.pkt_rx.clone(),
             self.state.output_mode,
@@ -1185,15 +1208,63 @@ pub fn read_flac_md5_hex(path: &Path) -> Option<String> {
     Some(hex)
 }
 
-fn open_cpal_stream(
+fn open_output_stream(
     atomics: Arc<SharedAudioAtomics>,
     pkt_rx: Receiver<AudioPacket>,
     mode: AudioOutputMode,
     mix_mode: PlaybackMixMode,
     desired_sr: u32,
-) -> Result<(cpal::Stream, u32, DacProbeInfo, bool, String, bool), AudioError> {
-    let host = cpal::default_host();
+) -> Result<(PlaybackStream, u32, DacProbeInfo, bool, String, bool), AudioError> {
     let mut info = device_manager::probe_dac_info();
+    let want_usb = match mode {
+        AudioOutputMode::Auto => info.usb_card_idx.is_some() || info.usb_card_name.is_some(),
+        AudioOutputMode::UsbDac => true,
+        AudioOutputMode::Onboard35mm => false,
+    };
+
+    #[cfg(target_os = "linux")]
+    if want_usb {
+        if let Some(usb_card) = info.usb_card_idx {
+            match open_linux_usb_alsa_stream(
+                usb_card,
+                info.usb_pcm_dev,
+                info.usb_card_id.as_deref(),
+                mix_mode,
+                desired_sr,
+                &info.capabilities.supported_rates,
+                Arc::clone(&atomics),
+                pkt_rx.clone(),
+            ) {
+                Ok((stream, sr, fmt_label, is_hw)) => {
+                    let (_, resolved_name) =
+                        device_manager::resolve_active_device_identity(mode, &info);
+                    info.active_name = resolved_name;
+                    let _ = device_manager::sync_hw_dac_volume(usb_card, 1.0);
+                    return Ok((
+                        PlaybackStream::Alsa(stream),
+                        sr,
+                        info,
+                        true,
+                        fmt_label,
+                        is_hw,
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("[xincedd] USB ALSA direct open failed ({e}); mode={mode:?}");
+                    if mode == AudioOutputMode::UsbDac {
+                        return Err(e);
+                    }
+                }
+            }
+        } else if mode == AudioOutputMode::UsbDac {
+            return Err(AudioError::DeviceOpen(
+                "no USB DAC card found in /proc/asound/cards".to_string(),
+            ));
+        }
+    }
+
+    let _ = want_usb;
+    let host = cpal::default_host();
     let candidates = collect_bit_perfect_candidates(&host, mode, mix_mode, desired_sr, &info);
     if candidates.is_empty() {
         return Err(AudioError::DeviceOpen("no output audio device found".to_string()));
@@ -1259,11 +1330,455 @@ fn open_cpal_stream(
             .to_string();
             let (_, resolved_name) = device_manager::resolve_active_device_identity(mode, &info);
             info.active_name = resolved_name;
-            return Ok((stream, sample_rate, info, is_usb, fmt_label, is_hw));
+            return Ok((
+                PlaybackStream::Cpal(stream),
+                sample_rate,
+                info,
+                is_usb,
+                fmt_label,
+                is_hw,
+            ));
         }
     }
 
     Err(last_err)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn open_linux_usb_alsa_stream(
+    card_idx: u32,
+    pcm_dev: u32,
+    card_id_name: Option<&str>,
+    mix_mode: PlaybackMixMode,
+    desired_sr: u32,
+    cap_rates: &[u32],
+    atomics: Arc<SharedAudioAtomics>,
+    pkt_rx: Receiver<AudioPacket>,
+) -> Result<(AlsaDirectStream, u32, String, bool), AudioError> {
+    use alsa::pcm::{Access, Format, HwParams, PCM};
+    use alsa::{Direction, ValueOr};
+
+    let mut pcm_names = vec![format!("plughw:{card_idx},{pcm_dev}")];
+    if let Some(id_name) = card_id_name {
+        let trimmed = id_name.trim();
+        if !trimmed.is_empty() {
+            pcm_names.push(format!("sysdefault:CARD={trimmed}"));
+        }
+    }
+    if mix_mode == PlaybackMixMode::BitPerfectExclusive {
+        pcm_names.push(format!("hw:{card_idx},{pcm_dev}"));
+    }
+
+    let mut sr_list = Vec::new();
+    let best_sr = crate::audio::bit_perfect::choose_integer_target_rate(desired_sr, cap_rates);
+    for r in [best_sr, desired_sr, 48_000, 44_100, 96_000] {
+        if r >= 44_100 && !sr_list.contains(&r) {
+            sr_list.push(r);
+        }
+    }
+
+    let fmts = [(Format::S16LE, "S16_LE"), (Format::S32LE, "S32_LE")];
+    let mut last_err = "no compatible USB ALSA parameters".to_string();
+
+    for pcm_name in &pcm_names {
+        let is_hw = pcm_name.starts_with("hw:") || pcm_name.starts_with("plughw:");
+        for &(fmt, fmt_label) in &fmts {
+            for &rate in &sr_list {
+                let pcm = match PCM::new(pcm_name, Direction::Playback, false) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        last_err = format!("{pcm_name}: {e}");
+                        break;
+                    }
+                };
+                let setup_res: Result<(u32, usize, u32), alsa::Error> = (|| {
+                    let hwp = HwParams::any(&pcm)?;
+                    hwp.set_access(Access::RWInterleaved)?;
+                    hwp.set_format(fmt)?;
+                    let ch = hwp.set_channels_near(2)?;
+                    let actual_sr = hwp.set_rate_near(rate, ValueOr::Nearest)?;
+                    let period = hwp.set_period_size_near(1024, ValueOr::Nearest)?;
+                    let _ = hwp.set_buffer_size_near(period.saturating_mul(4));
+                    pcm.hw_params(&hwp)?;
+                    if let Ok(swp) = pcm.sw_params_current() {
+                        let _ = swp.set_start_threshold(period.max(1));
+                        let _ = pcm.sw_params(&swp);
+                    }
+                    pcm.prepare()?;
+                    Ok((actual_sr, period.clamp(256, 4096) as usize, ch.clamp(1, 2)))
+                })();
+
+                match setup_res {
+                    Ok((actual_sr, period_frames, actual_ch)) => {
+                        eprintln!(
+                            "[xincedd] opened USB DAC ALSA '{pcm_name}' ({actual_sr} Hz, {actual_ch}ch, {fmt_label})"
+                        );
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let stop_bg = Arc::clone(&stop);
+                        let handle = thread::Builder::new()
+                            .name("xincedd-usb-alsa".to_string())
+                            .spawn(move || {
+                                let mut core = AudioRenderCore::new(
+                                    actual_sr,
+                                    actual_ch as usize,
+                                    atomics,
+                                    pkt_rx,
+                                );
+                                let ch_usize = actual_ch as usize;
+                                if fmt == Format::S32LE {
+                                    let mut buf = vec![0_i32; period_frames * ch_usize];
+                                    while !stop_bg.load(Ordering::Acquire) {
+                                        core.render_buffer(&mut buf, |s, dither| dither.quantize_i32(s));
+                                        let Ok(io) = pcm.io_i32() else {
+                                            core.atomics.stream_failed.store(true, Ordering::Release);
+                                            break;
+                                        };
+                                        let mut offset_frames = 0_usize;
+                                        while offset_frames < period_frames && !stop_bg.load(Ordering::Acquire) {
+                                            let sample_idx = offset_frames * ch_usize;
+                                            let Some(slice) = buf.get(sample_idx..) else {
+                                                break;
+                                            };
+                                            match io.writei(slice) {
+                                                Ok(n) => offset_frames += n.max(1),
+                                                Err(e) => {
+                                                    if pcm.recover(e.errno(), true).is_err() {
+                                                        core.atomics.stream_failed.store(true, Ordering::Release);
+                                                        return;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let mut buf = vec![0_i16; period_frames * ch_usize];
+                                    while !stop_bg.load(Ordering::Acquire) {
+                                        core.render_buffer(&mut buf, |s, dither| dither.quantize_i16(s));
+                                        let Ok(io) = pcm.io_i16() else {
+                                            core.atomics.stream_failed.store(true, Ordering::Release);
+                                            break;
+                                        };
+                                        let mut offset_frames = 0_usize;
+                                        while offset_frames < period_frames && !stop_bg.load(Ordering::Acquire) {
+                                            let sample_idx = offset_frames * ch_usize;
+                                            let Some(slice) = buf.get(sample_idx..) else {
+                                                break;
+                                            };
+                                            match io.writei(slice) {
+                                                Ok(n) => offset_frames += n.max(1),
+                                                Err(e) => {
+                                                    if pcm.recover(e.errno(), true).is_err() {
+                                                        core.atomics.stream_failed.store(true, Ordering::Release);
+                                                        return;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            .map_err(|e| AudioError::DeviceOpen(e.to_string()))?;
+
+                        return Ok((
+                            AlsaDirectStream {
+                                stop,
+                                handle: Some(handle),
+                            },
+                            actual_sr,
+                            fmt_label.to_string(),
+                            is_hw,
+                        ));
+                    }
+                    Err(e) => {
+                        last_err = format!("{pcm_name} ({rate}Hz {fmt_label}): {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    Err(AudioError::DeviceOpen(last_err))
+}
+
+struct AudioRenderCore {
+    eq: ParametricEq10,
+    autoeq_preamp_db: f64,
+    autoeq_active: bool,
+    crossfeed: BauerCrossfeed64,
+    last_cf_raw: u32,
+    dither: TpdfDither64,
+    sig_gen: SignalGenerator64,
+    cur_pkt: AudioPacket,
+    cur_idx: usize,
+    pkt_frames_consumed: u64,
+    env_gain: f64,
+    safe_ramp_step: f64,
+    fade_out_step: f64,
+    fft_ring: [f32; 128],
+    fft_pos: usize,
+    sample_rate: u32,
+    channels: usize,
+    atomics: Arc<SharedAudioAtomics>,
+    pkt_rx: Receiver<AudioPacket>,
+}
+
+impl AudioRenderCore {
+    fn new(
+        sample_rate: u32,
+        channels: usize,
+        atomics: Arc<SharedAudioAtomics>,
+        pkt_rx: Receiver<AudioPacket>,
+    ) -> Self {
+        let safe_ramp_step = 1.0 / (f64::from(sample_rate.max(8000)) * 0.250).max(1.0);
+        let fade_out_step = 1.0 / (f64::from(sample_rate.max(8000)) * 0.015).max(1.0);
+        Self {
+            eq: ParametricEq10::new(),
+            autoeq_preamp_db: 0.0,
+            autoeq_active: false,
+            crossfeed: BauerCrossfeed64::new(f64::from(sample_rate), CrossfeedLevel::Off),
+            last_cf_raw: 0,
+            dither: TpdfDither64::new(),
+            sig_gen: SignalGenerator64::new(),
+            cur_pkt: AudioPacket::default(),
+            cur_idx: 0,
+            pkt_frames_consumed: 0,
+            env_gain: 0.0,
+            safe_ramp_step,
+            fade_out_step,
+            fft_ring: [0.0; 128],
+            fft_pos: 0,
+            sample_rate,
+            channels,
+            atomics,
+            pkt_rx,
+        }
+    }
+
+    fn render_buffer<T, F>(&mut self, data: &mut [T], mut convert: F)
+    where
+        T: SizedSample,
+        F: FnMut(f64, &mut TpdfDither64) -> T,
+    {
+        self.atomics.cb_ticks.fetch_add(1, Ordering::Relaxed);
+        let mut sum_sq_l = 0.0_f64;
+        let mut sum_sq_r = 0.0_f64;
+        let mut peak_l = 0.0_f64;
+        let mut peak_r = 0.0_f64;
+
+        if self.atomics.flush_ring.swap(false, Ordering::AcqRel) {
+            self.cur_pkt = AudioPacket::default();
+            self.cur_idx = 0;
+            self.pkt_frames_consumed = 0;
+            self.env_gain = 0.0;
+            self.eq.reset_state();
+            self.crossfeed.reset_state();
+            while self.pkt_rx.try_recv().is_ok() {}
+        }
+        if self.atomics.soft_ramp_trigger.swap(false, Ordering::AcqRel) {
+            self.env_gain = 0.0;
+        }
+
+        if self.atomics.autoeq_dirty.swap(false, Ordering::AcqRel) {
+            if let Ok(guard) = self.atomics.autoeq_specs.try_lock() {
+                self.autoeq_preamp_db = guard.0;
+                if guard.1.is_empty() {
+                    self.autoeq_active = false;
+                } else {
+                    self.autoeq_active = true;
+                    self.eq.update_autoeq(f64::from(self.sample_rate), &guard.1);
+                }
+            }
+        }
+
+        if self.atomics.eq_dirty.swap(false, Ordering::AcqRel) && !self.autoeq_active {
+            let mut gains = [0.0_f32; 5];
+            for (i, slot) in self.atomics.eq_gains_bits.iter().enumerate() {
+                if let Some(g) = gains.get_mut(i) {
+                    *g = f32::from_bits(slot.load(Ordering::Acquire));
+                }
+            }
+            self.eq.update_5band(f64::from(self.sample_rate), gains);
+        }
+
+        let cf_raw = self.atomics.crossfeed_level.load(Ordering::Acquire);
+        if cf_raw != self.last_cf_raw {
+            self.last_cf_raw = cf_raw;
+            self.crossfeed
+                .configure(f64::from(self.sample_rate), u32_to_crossfeed(cf_raw));
+        }
+
+        let lab_sig = u32_to_lab_signal(self.atomics.lab_signal.load(Ordering::Acquire));
+        let playing = self.atomics.is_playing.load(Ordering::Acquire);
+
+        if lab_sig == AudioLabSignal::Off && !playing && self.env_gain <= 0.0001 {
+            let silence = convert(0.0, &mut self.dither);
+            data.fill(silence);
+            return;
+        }
+
+        let vol = f64::from_bits(self.atomics.volume_bits.load(Ordering::Acquire));
+        let sleep_gain = f64::from_bits(self.atomics.sleep_gain_bits.load(Ordering::Acquire));
+        let bp = self.atomics.bit_perfect.load(Ordering::Acquire);
+        let hw_mixer = self.atomics.hw_mixer_active.load(Ordering::Acquire);
+        let bal = f64::from_bits(self.atomics.balance_bits.load(Ordering::Acquire));
+        let preamp = f64::from_bits(self.atomics.preamp_bits.load(Ordering::Acquire));
+        let rg = f64::from_bits(self.atomics.rg_gain_bits.load(Ordering::Acquire));
+        let gain_mode_db = f64::from_bits(self.atomics.gain_mode_bits.load(Ordering::Acquire));
+
+        let sw_vol = if bp && hw_mixer { 1.0 } else { vol };
+        let dsp_gain_db = if bp {
+            preamp.max(0.0) + gain_mode_db
+        } else {
+            preamp + rg + gain_mode_db + if self.autoeq_active { self.autoeq_preamp_db } else { 0.0 }
+        };
+        let base_gain = sw_vol * sleep_gain * db_to_linear_f64(dsp_gain_db);
+        let l_gain = if !bp && bal > 0.0 { 1.0 - bal } else { 1.0 };
+        let r_gain = if !bp && bal < 0.0 { 1.0 + bal } else { 1.0 };
+
+        let mut frames_written = 0_usize;
+        let ch_count = self.channels.max(1);
+        let total_frames = data.len() / ch_count;
+
+        while frames_written < total_frames {
+            if lab_sig != AudioLabSignal::Off || playing {
+                self.env_gain = (self.env_gain + self.safe_ramp_step).min(1.0);
+            } else {
+                self.env_gain = (self.env_gain - self.fade_out_step).max(0.0);
+            }
+
+            let (sl, sr, is_dop) = if lab_sig != AudioLabSignal::Off {
+                let (gl, gr) = self.sig_gen.next_frame(lab_sig, f64::from(self.sample_rate));
+                (gl, gr, false)
+            } else {
+                if self.cur_idx >= self.cur_pkt.len as usize {
+                    match self.pkt_rx.try_recv() {
+                        Ok(pkt) => {
+                            self.cur_pkt = pkt;
+                            self.cur_idx = 0;
+                            self.pkt_frames_consumed = 0;
+                            self.atomics.position_ms.store(pkt.pos_ms, Ordering::Release);
+                            self.atomics
+                                .current_track_id
+                                .store(pkt.track_id, Ordering::Release);
+                        }
+                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                            let silence = convert(0.0, &mut self.dither);
+                            let start = frames_written * ch_count;
+                            if let Some(rest) = data.get_mut(start..) {
+                                rest.fill(silence);
+                            }
+                            break;
+                        }
+                    }
+                }
+                let l = self.cur_pkt.samples.get(self.cur_idx).copied().unwrap_or(0.0);
+                let r = self
+                    .cur_pkt
+                    .samples
+                    .get(self.cur_idx + 1)
+                    .copied()
+                    .unwrap_or(0.0);
+                self.cur_idx += 2;
+                self.pkt_frames_consumed += 1;
+                (l, r, self.cur_pkt.is_dop)
+            };
+
+            let (out_l, out_r) = if is_dop {
+                (sl, sr)
+            } else if bp && lab_sig == AudioLabSignal::Off {
+                let total_gain = base_gain * self.env_gain;
+                if total_gain > 1.0 {
+                    (
+                        limit_0dbfs_f64(sl * total_gain),
+                        limit_0dbfs_f64(sr * total_gain),
+                    )
+                } else {
+                    (
+                        (sl * total_gain).clamp(-1.0, 1.0),
+                        (sr * total_gain).clamp(-1.0, 1.0),
+                    )
+                }
+            } else {
+                let (cfl, cfr) = self.crossfeed.process_stereo(sl, sr);
+                let (el, er) = self.eq.process_stereo(cfl, cfr);
+                let total_gain = base_gain * self.env_gain;
+                (
+                    limit_0dbfs_f64(el * total_gain * l_gain),
+                    limit_0dbfs_f64(er * total_gain * r_gain),
+                )
+            };
+
+            let base = frames_written * ch_count;
+            sum_sq_l += out_l * out_l;
+            sum_sq_r += out_r * out_r;
+            peak_l = peak_l.max(out_l.abs());
+            peak_r = peak_r.max(out_r.abs());
+            if let Some(slot) = self.fft_ring.get_mut(self.fft_pos & 63) {
+                *slot = ((out_l + out_r) * 0.5) as f32;
+            }
+            self.fft_pos = (self.fft_pos + 1) & 63;
+            if ch_count == 1 {
+                if let Some(cell) = data.get_mut(base) {
+                    *cell = convert(f64::midpoint(out_l, out_r), &mut self.dither);
+                }
+            } else {
+                if let Some(cell) = data.get_mut(base) {
+                    *cell = convert(out_l, &mut self.dither);
+                }
+                if let Some(cell) = data.get_mut(base + 1) {
+                    *cell = convert(out_r, &mut self.dither);
+                }
+                for ch in 2..ch_count {
+                    if let Some(cell) = data.get_mut(base + ch) {
+                        *cell = convert(0.0, &mut self.dither);
+                    }
+                }
+            }
+            frames_written += 1;
+        }
+
+        if frames_written > 0 && self.cur_pkt.track_id != 0 && lab_sig == AudioLabSignal::Off {
+            self.atomics
+                .sample_counter
+                .fetch_add(frames_written as u64, Ordering::Relaxed);
+            let sub_ms = (self.pkt_frames_consumed * 1000) / u64::from(self.sample_rate.max(1));
+            self.atomics
+                .position_ms
+                .store(self.cur_pkt.pos_ms.saturating_add(sub_ms), Ordering::Release);
+        }
+
+        if frames_written > 0 {
+            let n = frames_written as f64;
+            let rms_l = (sum_sq_l / n).sqrt().max(1e-6);
+            let rms_r = (sum_sq_r / n).sqrt().max(1e-6);
+            let db_l = (20.0 * rms_l.log10()).clamp(-60.0, 0.0) as f32;
+            let db_r = (20.0 * rms_r.log10()).clamp(-60.0, 0.0) as f32;
+            let peak_db = (20.0 * peak_l.max(peak_r).max(1e-6).log10()).clamp(-60.0, 0.0);
+            let avg_rms_db = f64::midpoint(f64::from(db_l), f64::from(db_r));
+            let dr = (peak_db - avg_rms_db).clamp(0.0, 24.0) as f32;
+
+            self.atomics.vu_left_bits.store(db_l.to_bits(), Ordering::Relaxed);
+            self.atomics.vu_right_bits.store(db_r.to_bits(), Ordering::Relaxed);
+            self.atomics.vu_peak_l.store(peak_l >= 0.98, Ordering::Relaxed);
+            self.atomics.vu_peak_r.store(peak_r >= 0.98, Ordering::Relaxed);
+            self.atomics.dr_db_bits.store(dr.to_bits(), Ordering::Relaxed);
+            self.atomics
+                .peak_dbfs_bits
+                .store((peak_db as f32).to_bits(), Ordering::Relaxed);
+
+            for (i, dst) in self.atomics.spectrum_bands.iter().enumerate() {
+                let s = self
+                    .fft_ring
+                    .get((self.fft_pos + i) & 63)
+                    .copied()
+                    .unwrap_or(0.0);
+                dst.store(s.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 fn build_typed_stream<T, F>(
@@ -1279,236 +1794,14 @@ where
     T: SizedSample,
     F: FnMut(f64, &mut TpdfDither64) -> T + Send + 'static,
 {
-    let mut eq = ParametricEq10::new();
-    let mut autoeq_preamp_db = 0.0_f64;
-    let mut autoeq_active = false;
-    let mut crossfeed = BauerCrossfeed64::new(f64::from(sample_rate), CrossfeedLevel::Off);
-    let mut last_cf_raw = 0_u32;
-    let mut dither = TpdfDither64::new();
-    let mut sig_gen = SignalGenerator64::new();
-    let mut cur_pkt = AudioPacket::default();
-    let mut cur_idx: usize = 0;
-    let mut pkt_frames_consumed: u64 = 0;
-    let mut env_gain: f64 = 0.0;
-    // 250ms Safe Volume Ramp on device plug / start; 15ms fast fade on pause
-    let safe_ramp_step: f64 = 1.0 / (f64::from(sample_rate.max(8000)) * 0.250).max(1.0);
-    let fade_out_step: f64 = 1.0 / (f64::from(sample_rate.max(8000)) * 0.015).max(1.0);
-
-    let cb_atomics = Arc::clone(&atomics);
     let err_atomics = Arc::clone(&atomics);
-    let mut fft_ring = [0.0_f32; 128];
-    let mut fft_pos = 0_usize;
+    let mut core = AudioRenderCore::new(sample_rate, channels, atomics, pkt_rx);
 
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                cb_atomics.cb_ticks.fetch_add(1, Ordering::Relaxed);
-                let mut sum_sq_l = 0.0_f64;
-                let mut sum_sq_r = 0.0_f64;
-                let mut peak_l = 0.0_f64;
-                let mut peak_r = 0.0_f64;
-                if atomics.flush_ring.swap(false, Ordering::AcqRel) {
-                    cur_pkt = AudioPacket::default();
-                    cur_idx = 0;
-                    pkt_frames_consumed = 0;
-                    env_gain = 0.0;
-                    eq.reset_state();
-                    crossfeed.reset_state();
-                    while pkt_rx.try_recv().is_ok() {}
-                }
-                if atomics.soft_ramp_trigger.swap(false, Ordering::AcqRel) {
-                    env_gain = 0.0;
-                }
-
-                if atomics.autoeq_dirty.swap(false, Ordering::AcqRel) {
-                    if let Ok(guard) = atomics.autoeq_specs.try_lock() {
-                        autoeq_preamp_db = guard.0;
-                        if guard.1.is_empty() {
-                            autoeq_active = false;
-                        } else {
-                            autoeq_active = true;
-                            eq.update_autoeq(f64::from(sample_rate), &guard.1);
-                        }
-                    }
-                }
-
-                if atomics.eq_dirty.swap(false, Ordering::AcqRel) && !autoeq_active {
-                    let mut gains = [0.0_f32; 5];
-                    for (i, slot) in atomics.eq_gains_bits.iter().enumerate() {
-                        if let Some(g) = gains.get_mut(i) {
-                            *g = f32::from_bits(slot.load(Ordering::Acquire));
-                        }
-                    }
-                    eq.update_5band(f64::from(sample_rate), gains);
-                }
-
-                let cf_raw = atomics.crossfeed_level.load(Ordering::Acquire);
-                if cf_raw != last_cf_raw {
-                    last_cf_raw = cf_raw;
-                    crossfeed.configure(f64::from(sample_rate), u32_to_crossfeed(cf_raw));
-                }
-
-                let lab_sig = u32_to_lab_signal(atomics.lab_signal.load(Ordering::Acquire));
-                let playing = atomics.is_playing.load(Ordering::Acquire);
-
-                if lab_sig == AudioLabSignal::Off && !playing && env_gain <= 0.0001 {
-                    let silence = convert(0.0, &mut dither);
-                    data.fill(silence);
-                    return;
-                }
-
-                let vol = f64::from_bits(atomics.volume_bits.load(Ordering::Acquire));
-                let sleep_gain = f64::from_bits(atomics.sleep_gain_bits.load(Ordering::Acquire));
-                let bp = atomics.bit_perfect.load(Ordering::Acquire);
-                let hw_mixer = atomics.hw_mixer_active.load(Ordering::Acquire);
-                let bal = f64::from_bits(atomics.balance_bits.load(Ordering::Acquire));
-                let preamp = f64::from_bits(atomics.preamp_bits.load(Ordering::Acquire));
-                let rg = f64::from_bits(atomics.rg_gain_bits.load(Ordering::Acquire));
-                let gain_mode_db = f64::from_bits(atomics.gain_mode_bits.load(Ordering::Acquire));
-
-                let sw_vol = if bp && hw_mixer { 1.0 } else { vol };
-                let dsp_gain_db = if bp {
-                    preamp.max(0.0) + gain_mode_db
-                } else {
-                    preamp + rg + gain_mode_db + if autoeq_active { autoeq_preamp_db } else { 0.0 }
-                };
-                let base_gain = sw_vol * sleep_gain * db_to_linear_f64(dsp_gain_db);
-                let l_gain = if !bp && bal > 0.0 { 1.0 - bal } else { 1.0 };
-                let r_gain = if !bp && bal < 0.0 { 1.0 + bal } else { 1.0 };
-
-                let mut frames_written = 0_usize;
-                let ch_count = channels.max(1);
-                let total_frames = data.len() / ch_count;
-
-                while frames_written < total_frames {
-                    if lab_sig != AudioLabSignal::Off || playing {
-                        env_gain = (env_gain + safe_ramp_step).min(1.0);
-                    } else {
-                        env_gain = (env_gain - fade_out_step).max(0.0);
-                    }
-
-                    let (sl, sr, is_dop) = if lab_sig != AudioLabSignal::Off {
-                        let (gl, gr) = sig_gen.next_frame(lab_sig, f64::from(sample_rate));
-                        (gl, gr, false)
-                    } else {
-                        if cur_idx >= cur_pkt.len as usize {
-                            match pkt_rx.try_recv() {
-                                Ok(pkt) => {
-                                    cur_pkt = pkt;
-                                    cur_idx = 0;
-                                    pkt_frames_consumed = 0;
-                                    atomics.position_ms.store(pkt.pos_ms, Ordering::Release);
-                                    atomics
-                                        .current_track_id
-                                        .store(pkt.track_id, Ordering::Release);
-                                }
-                                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                                    let silence = convert(0.0, &mut dither);
-                                    let start = frames_written * ch_count;
-                                    if let Some(rest) = data.get_mut(start..) {
-                                        rest.fill(silence);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        let l = cur_pkt.samples.get(cur_idx).copied().unwrap_or(0.0);
-                        let r = cur_pkt.samples.get(cur_idx + 1).copied().unwrap_or(0.0);
-                        cur_idx += 2;
-                        pkt_frames_consumed += 1;
-                        (l, r, cur_pkt.is_dop)
-                    };
-
-                    // DoP frames must NEVER be scaled or filtered or the DAC loses DSD lock
-                    let (out_l, out_r) = if is_dop {
-                        (sl, sr)
-                    } else if bp && lab_sig == AudioLabSignal::Off {
-                        let total_gain = base_gain * env_gain;
-                        if total_gain > 1.0 {
-                            (
-                                limit_0dbfs_f64(sl * total_gain),
-                                limit_0dbfs_f64(sr * total_gain),
-                            )
-                        } else {
-                            (
-                                (sl * total_gain).clamp(-1.0, 1.0),
-                                (sr * total_gain).clamp(-1.0, 1.0),
-                            )
-                        }
-                    } else {
-                        let (cfl, cfr) = crossfeed.process_stereo(sl, sr);
-                        let (el, er) = eq.process_stereo(cfl, cfr);
-                        let total_gain = base_gain * env_gain;
-                        (
-                            limit_0dbfs_f64(el * total_gain * l_gain),
-                            limit_0dbfs_f64(er * total_gain * r_gain),
-                        )
-                    };
-
-                    let base = frames_written * ch_count;
-                    sum_sq_l += out_l * out_l;
-                    sum_sq_r += out_r * out_r;
-                    peak_l = peak_l.max(out_l.abs());
-                    peak_r = peak_r.max(out_r.abs());
-                    if let Some(slot) = fft_ring.get_mut(fft_pos & 63) {
-                        *slot = ((out_l + out_r) * 0.5) as f32;
-                    }
-                    fft_pos = (fft_pos + 1) & 63;
-                    if ch_count == 1 {
-                        if let Some(cell) = data.get_mut(base) {
-                            *cell = convert(f64::midpoint(out_l, out_r), &mut dither);
-                        }
-                    } else {
-                        if let Some(cell) = data.get_mut(base) {
-                            *cell = convert(out_l, &mut dither);
-                        }
-                        if let Some(cell) = data.get_mut(base + 1) {
-                            *cell = convert(out_r, &mut dither);
-                        }
-                        for ch in 2..ch_count {
-                            if let Some(cell) = data.get_mut(base + ch) {
-                                *cell = convert(0.0, &mut dither);
-                            }
-                        }
-                    }
-                    frames_written += 1;
-                }
-
-                if frames_written > 0 && cur_pkt.track_id != 0 && lab_sig == AudioLabSignal::Off {
-                    atomics
-                        .sample_counter
-                        .fetch_add(frames_written as u64, Ordering::Relaxed);
-                    let sub_ms = (pkt_frames_consumed * 1000) / u64::from(sample_rate.max(1));
-                    atomics
-                        .position_ms
-                        .store(cur_pkt.pos_ms.saturating_add(sub_ms), Ordering::Release);
-                }
-
-                if frames_written > 0 {
-                    let n = frames_written as f64;
-                    let rms_l = (sum_sq_l / n).sqrt().max(1e-6);
-                    let rms_r = (sum_sq_r / n).sqrt().max(1e-6);
-                    let db_l = (20.0 * rms_l.log10()).clamp(-60.0, 0.0) as f32;
-                    let db_r = (20.0 * rms_r.log10()).clamp(-60.0, 0.0) as f32;
-                    let peak_db = (20.0 * peak_l.max(peak_r).max(1e-6).log10()).clamp(-60.0, 0.0);
-                    let avg_rms_db = f64::midpoint(f64::from(db_l), f64::from(db_r));
-                    let dr = (peak_db - avg_rms_db).clamp(0.0, 24.0) as f32;
-
-                    atomics.vu_left_bits.store(db_l.to_bits(), Ordering::Relaxed);
-                    atomics.vu_right_bits.store(db_r.to_bits(), Ordering::Relaxed);
-                    atomics.vu_peak_l.store(peak_l >= 0.98, Ordering::Relaxed);
-                    atomics.vu_peak_r.store(peak_r >= 0.98, Ordering::Relaxed);
-                    atomics.dr_db_bits.store(dr.to_bits(), Ordering::Relaxed);
-                    atomics
-                        .peak_dbfs_bits
-                        .store((peak_db as f32).to_bits(), Ordering::Relaxed);
-
-                    for (i, dst) in atomics.spectrum_bands.iter().enumerate() {
-                        let s = fft_ring.get((fft_pos + i) & 63).copied().unwrap_or(0.0);
-                        dst.store(s.to_bits(), Ordering::Relaxed);
-                    }
-                }
+                core.render_buffer(data, &mut convert);
             },
             move |_err| {
                 err_atomics.stream_failed.store(true, Ordering::Release);

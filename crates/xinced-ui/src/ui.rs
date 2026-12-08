@@ -689,6 +689,7 @@ impl<'a> AppState<'a> {
     }
 
     /// Direct mouse click support on the 1024x768 screen for effortless Windows testing.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn handle_screen_click(&mut self, mx: i32, my: i32, ipc: &mut IpcClient) {
         if !(0..WIN_W).contains(&mx) || !(0..WIN_H).contains(&my) {
             return;
@@ -1558,7 +1559,7 @@ impl<'a> AppState<'a> {
                     self.tracks = v;
                     self.loaded_lyrics_track = 0;
                     self.rebuild_rows();
-                    self.set_toast(format!("Scanned {} tracks", self.tracks.len()));
+                    self.set_toast("Scanning SD card in background...");
                 }
             }
             (SettingsTab::PowerCool, 1) => {
@@ -2022,7 +2023,7 @@ impl<'a> AppState<'a> {
                             self.tracks = v;
                             self.loaded_lyrics_track = 0;
                             self.rebuild_rows();
-                            self.set_toast(format!("Scanned {} tracks", self.tracks.len()));
+                            self.set_toast("Scanning SD card in background...");
                         }
                     }
                     5 => {
@@ -2316,8 +2317,8 @@ impl<'a> AppState<'a> {
         let pos_ms = self.lyrics_pos_ms();
         let active = self.lyrics.active_line_index(pos_ms);
         if just_loaded_lyrics && !self.wrapped_lyrics.is_empty() {
-            let start = active.unwrap_or(0);
-            self.prewarm_lyric_window(fonts, start, 5);
+            let start = active.unwrap_or(0).saturating_sub(1);
+            self.prewarm_lyric_window(fonts, start, 6);
         } else if self.prewarm_lyric_progressive(fonts, 2) {
             animating = true;
         }

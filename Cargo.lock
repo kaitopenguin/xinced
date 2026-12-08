@@ -1743,6 +1743,7 @@ dependencies = [
 name = "xincedd"
 version = "0.1.0"
 dependencies = [
+ "alsa",
  "bincode",
  "cpal",
  "crossbeam-channel",
