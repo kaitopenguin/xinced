@@ -162,26 +162,36 @@ jobs:
 
       - name: Configure Ubuntu ARM64 multi-arch & sysroot libs
         run: |
-          sudo dpkg --add-architecture arm64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil pkg-config zip
+
           CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
-            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
-          fi
-          if [ -f /etc/apt/sources.list ]; then
-            sudo sed -i -E 's|^deb (https?://)|deb [arch=amd64] \1|g' /etc/apt/sources.list
-          fi
-          sudo tee /etc/apt/sources.list.d/arm64-ports.list >/dev/null <<EOF
+          mkdir -p /tmp/arm64-apt/var/lib/apt/lists/partial /tmp/arm64-apt/var/cache/apt/archives/partial /tmp/arm64-debs /tmp/arm64-sysroot
+          touch /tmp/arm64-apt/status
+          cat <<EOF > /tmp/arm64-apt/sources.list
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME} main universe restricted
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-updates main universe restricted
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-security main universe restricted
           EOF
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            python3-pil \
-            pkg-config \
-            zip \
-            libsdl2-dev:arm64 \
-            libasound2-dev:arm64
+          APT_OPTS="-o Dir::Etc::sourcelist=/tmp/arm64-apt/sources.list -o Dir::Etc::sourceparts=- -o Dir::State::lists=/tmp/arm64-apt/var/lib/apt/lists -o Dir::State::status=/tmp/arm64-apt/status -o Dir::Cache::archives=/tmp/arm64-apt/var/cache/apt/archives -o APT::Architecture=arm64"
+          apt-get $APT_OPTS update
+          (
+            cd /tmp/arm64-debs
+            apt-get $APT_OPTS download libsdl2-dev:arm64 libsdl2-2.0-0:arm64 libasound2-dev:arm64
+            apt-get $APT_OPTS download libasound2t64:arm64 || apt-get $APT_OPTS download libasound2:arm64
+          )
+          for f in /tmp/arm64-debs/*.deb; do
+            dpkg-deb -x "$f" /tmp/arm64-sysroot
+          done
+          for l in /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/*.so*; do
+            if [ -L "$l" ]; then
+              t=$(readlink "$l")
+              case "$t" in
+                /*) ln -sf "/tmp/arm64-sysroot$t" "$l" ;;
+              esac
+            fi
+          done
+          sed -i 's|^prefix=/usr$|prefix=/tmp/arm64-sysroot/usr|' /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig/*.pc
 
       - name: Generate vector icons & font assets
         run: python3 scripts/generate_assets.py
@@ -189,8 +199,8 @@ jobs:
       - name: Cross-compile ARM64 release for TrimUI Brick Pro
         env:
           PKG_CONFIG_ALLOW_CROSS: "1"
-          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
-          RUSTFLAGS: "-C target-cpu=cortex-a53 -C target-feature=+neon,+crc -C link-arg=-Wl,--allow-shlib-undefined -L /usr/lib/aarch64-linux-gnu"
+          PKG_CONFIG_PATH: /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu/pkgconfig
+          RUSTFLAGS: "-C target-cpu=cortex-a53 -C target-feature=+neon,+crc -C link-arg=-Wl,--allow-shlib-undefined -L /tmp/arm64-sysroot/usr/lib/aarch64-linux-gnu"
         run: cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28 --workspace
 
       - name: Stage & package Xinced-TrimUI-Brick-Pro-ARM64.zip
